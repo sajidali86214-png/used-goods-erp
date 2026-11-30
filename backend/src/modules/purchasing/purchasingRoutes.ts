@@ -16,11 +16,13 @@ import {
 import { createGRN } from "./grnService.js";
 import { reverseGrnLineReceipt } from "./grnCorrectionService.js";
 import { renderPurchaseOrderPdf } from "./poDocumentService.js";
-import { postSupplierAdvance, postSupplierCredit } from "../finance/ledgerService.js";
+import { postSupplierAdvance, postSupplierCredit, postSupplierPayment } from "../finance/ledgerService.js";
 import {
   createSupplierInvoice,
+  createSupplierInvoiceFromGrn,
   approveSupplierInvoice,
   disputeSupplierInvoice,
+  recordSupplierInvoicePayment,
   getUninvoicedGrnLines,
 } from "./supplierInvoiceService.js";
 import { prisma } from "../../lib/prisma.js";
@@ -135,6 +137,18 @@ const disputeInvoiceSchema = z.object({
   reason: z.string().min(1),
 });
 
+const createInvoiceFromGrnSchema = z.object({
+  invoiceDate: z.coerce.date().optional(),
+  dueDate: z.coerce.date().optional(),
+});
+
+const payInvoiceSchema = z.object({
+  amount: z.number().positive(),
+  paidAt: z.coerce.date(),
+  paymentMethodAccountId: z.string().min(1),
+  reference: z.string().optional(),
+});
+
 export async function purchasingRoutes(app: FastifyInstance) {
   app.get(
     "/purchasing/orders",
@@ -182,6 +196,7 @@ export async function purchasingRoutes(app: FastifyInstance) {
               grade: true,
               poLine: { include: { po: true } },
               lots: { include: { costLayers: { include: { grade: true }, where: { quantityRemaining: { gt: 0 } } } } },
+              invoiceLines: { select: { id: true } },
             },
           },
         },
@@ -331,6 +346,21 @@ export async function purchasingRoutes(app: FastifyInstance) {
   );
 
   app.post(
+    "/purchasing/grns/:id/create-invoice",
+    { preHandler: requirePermission("finance.payment") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = createInvoiceFromGrnSchema.parse(request.body);
+      try {
+        const invoice = await createSupplierInvoiceFromGrn({ grnId: id, ...body, actorUserId: request.authUser!.id });
+        return reply.code(201).send(invoice);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : "could_not_create_invoice" });
+      }
+    },
+  );
+
+  app.post(
     "/purchasing/grn-lines/:id/reverse",
     { preHandler: requirePermission("stock.receive") },
     async (request, reply) => {
@@ -350,7 +380,7 @@ export async function purchasingRoutes(app: FastifyInstance) {
     { preHandler: requirePermission("finance.payment") },
     async () =>
       prisma.supplierInvoice.findMany({
-        include: { supplier: true, po: true, lines: true },
+        include: { supplier: true, po: true, lines: true, payments: true },
         orderBy: { invoiceDate: "desc" },
         take: 200,
       }),
@@ -367,6 +397,7 @@ export async function purchasingRoutes(app: FastifyInstance) {
           supplier: true,
           po: true,
           lines: { include: { grnLine: { include: { product: true, grade: true, poLine: true } } } },
+          payments: { orderBy: { paidAt: "desc" } },
         },
       });
       if (!invoice) return reply.code(404).send({ error: "not_found" });
@@ -410,6 +441,22 @@ export async function purchasingRoutes(app: FastifyInstance) {
       const body = disputeInvoiceSchema.parse(request.body);
       const invoice = await disputeSupplierInvoice(id, body.reason, request.authUser!.id);
       return reply.send(invoice);
+    },
+  );
+
+  app.post(
+    "/purchasing/invoices/:id/pay",
+    { preHandler: requirePermission("finance.payment") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = payInvoiceSchema.parse(request.body);
+      try {
+        const payment = await recordSupplierInvoicePayment({ invoiceId: id, ...body });
+        await postSupplierPayment(payment.id, request.authUser!.id);
+        return reply.code(201).send(payment);
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_pay_invoice" });
+      }
     },
   );
 

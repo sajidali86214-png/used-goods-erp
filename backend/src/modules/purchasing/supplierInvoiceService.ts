@@ -125,6 +125,63 @@ export async function disputeSupplierInvoice(invoiceId: string, reason: string, 
   });
 }
 
+/**
+ * How much of an approved invoice is still actually owed in cash: the
+ * invoice amount, less whatever's already been matched against a prepaid
+ * advance, less whatever's already been paid directly against it. Shared by
+ * the payment guard below and reportService.ts's AP visibility, so both
+ * agree on what "outstanding" means.
+ */
+export async function getInvoiceOutstanding(invoiceId: string) {
+  const invoice = await prisma.supplierInvoice.findUniqueOrThrow({
+    where: { id: invoiceId },
+    include: { payments: true },
+  });
+  const alreadyPaid = sumDecimal(invoice.payments.map((p) => p.amount));
+  return invoice.amount.minus(invoice.matchedAdvance).minus(alreadyPaid);
+}
+
+/**
+ * Records a direct cash payment against an approved invoice's Accounts
+ * Payable — never more than what's actually still outstanding (amount,
+ * less any matched advance, less any prior payment). Doesn't post to the
+ * ledger itself; the route calls ledgerService.ts's `postSupplierPayment`
+ * right after, same split as recordSupplierAdvance/postSupplierAdvance.
+ */
+export async function recordSupplierInvoicePayment(params: {
+  invoiceId: string;
+  amount: Decimal | number;
+  paidAt: Date;
+  paymentMethodAccountId: string;
+  reference?: string;
+}) {
+  const invoice = await prisma.supplierInvoice.findUniqueOrThrow({ where: { id: params.invoiceId } });
+  if (invoice.approvalStatus !== "approved") {
+    throw new Error(`Cannot pay an invoice with approvalStatus "${invoice.approvalStatus}" — approve it first`);
+  }
+  if (invoice.isDisputed) {
+    throw new Error("Cannot pay a disputed invoice — resolve the dispute first");
+  }
+
+  const amount = new Decimal(params.amount);
+  const outstanding = await getInvoiceOutstanding(invoice.id);
+  if (amount.greaterThan(outstanding)) {
+    throw new Error(`Payment ${amount.toString()} exceeds the outstanding balance ${outstanding.toString()} for this invoice`);
+  }
+
+  return prisma.supplierPayment.create({
+    data: {
+      supplierId: invoice.supplierId,
+      invoiceId: invoice.id,
+      amount,
+      currencyId: invoice.currencyId,
+      paidAt: params.paidAt,
+      paymentMethodAccountId: params.paymentMethodAccountId,
+      reference: params.reference,
+    },
+  });
+}
+
 /** Feeds the "new invoice" form: the GRN lines on this PO that no invoice line has been raised against yet. */
 export async function getUninvoicedGrnLines(poId: string) {
   const po = await prisma.purchaseOrder.findUniqueOrThrow({ where: { id: poId }, include: { lines: true } });
@@ -138,4 +195,51 @@ export async function getUninvoicedGrnLines(poId: string) {
   });
 
   return grnLines.filter((g) => g.invoiceLines.length === 0);
+}
+
+/**
+ * One-click invoice creation straight from a GRN: every line on it that
+ * hasn't been invoiced yet becomes an invoice line, priced at its PO's unit
+ * price when it has one, falling back to the price actually paid for that
+ * line's lot (Lot.sourceUnitPrice — always present, PO-linked or not) when
+ * it doesn't. Delegates the actual creation (and its three-way match) to
+ * createSupplierInvoice so there's one source of truth for that logic.
+ */
+export async function createSupplierInvoiceFromGrn(params: { grnId: string; invoiceDate?: Date; dueDate?: Date; actorUserId: string }) {
+  const grn = await prisma.gRN.findUniqueOrThrow({
+    where: { id: params.grnId },
+    include: {
+      supplier: true,
+      lines: { include: { poLine: { include: { po: true } }, invoiceLines: true, lots: true, product: true } },
+    },
+  });
+
+  const uninvoiced = grn.lines.filter((l) => l.invoiceLines.length === 0);
+  if (uninvoiced.length === 0) {
+    throw new Error("Every line on this GRN has already been invoiced");
+  }
+
+  const lines = uninvoiced.map((line) => {
+    const unitPrice = line.poLine?.unitPrice ?? line.lots[0]?.sourceUnitPrice;
+    if (unitPrice === undefined) {
+      throw new Error(`${line.product.skuCode}: no PO price and no recorded purchase price to invoice this line at`);
+    }
+    return { grnLineId: line.id, quantity: line.receivedQty, unitPrice };
+  });
+
+  // A GRN normally carries lines from a single PO (or none); when it does,
+  // that becomes the invoice's PO — informational linkage only, not used
+  // for pricing beyond what's already resolved per line above.
+  const poIds = new Set(uninvoiced.map((l) => l.poLine?.poId).filter((id): id is string => !!id));
+  const poId = poIds.size === 1 ? [...poIds][0] : undefined;
+
+  return createSupplierInvoice({
+    supplierId: grn.supplierId,
+    poId,
+    currencyId: grn.supplier.defaultCurrencyId,
+    invoiceDate: params.invoiceDate ?? new Date(),
+    dueDate: params.dueDate,
+    lines,
+    actorUserId: params.actorUserId,
+  });
 }

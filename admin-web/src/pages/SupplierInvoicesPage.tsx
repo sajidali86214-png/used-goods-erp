@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { Fragment, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
@@ -19,17 +19,35 @@ interface InvoiceLineSummary {
   id: string;
   amount: string;
 }
+interface InvoicePayment {
+  id: string;
+  amount: string;
+  paidAt: string;
+  reference: string | null;
+}
 interface SupplierInvoice {
   id: string;
   supplier: Supplier;
   po: { id: string; poNumber: string } | null;
   amount: string;
+  matchedAdvance: string;
   invoiceDate: string;
   dueDate: string | null;
   approvalStatus: string;
   hasVariance: boolean;
   isDisputed: boolean;
   lines: InvoiceLineSummary[];
+  payments: InvoicePayment[];
+}
+interface Account {
+  id: string;
+  label: string;
+  kind: string;
+}
+
+function outstandingOf(inv: SupplierInvoice): number {
+  const paid = inv.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+  return Number(inv.amount) - Number(inv.matchedAdvance) - paid;
 }
 interface PoLineRef {
   id: string;
@@ -52,9 +70,11 @@ export function SupplierInvoicesPage() {
   const invoices = useFetch<SupplierInvoice[]>("/purchasing/invoices");
   const suppliers = useFetch<Supplier[]>("/suppliers");
   const pos = useFetch<PurchaseOrder[]>("/purchasing/orders");
+  const accounts = useFetch<Account[]>("/settings/accounts");
 
   const [showNew, setShowNew] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [payingInvoiceId, setPayingInvoiceId] = useState<string | null>(null);
 
   return (
     <div>
@@ -100,31 +120,148 @@ export function SupplierInvoicesPage() {
                 <th>Amount</th>
                 <th>Status</th>
                 <th>Match</th>
+                <th>Payment</th>
               </tr>
             </thead>
             <tbody>
-              {invoices.data.map((inv) => (
-                <tr key={inv.id}>
-                  <td>{inv.supplier.name}</td>
-                  <td>{inv.po?.poNumber ?? "—"}</td>
-                  <td>{new Date(inv.invoiceDate).toLocaleDateString()}</td>
-                  <td>{inv.dueDate ? new Date(inv.dueDate).toLocaleDateString() : "—"}</td>
-                  <td>
-                    <Link to={`/purchasing/invoices/${inv.id}`}>{Number(inv.amount).toLocaleString()}</Link>
-                  </td>
-                  <td>
-                    <span className="badge">{inv.approvalStatus}</span>
-                    {isOverdue(inv) && <span className="badge" style={{ marginLeft: 6, background: "#b42318" }}>overdue</span>}
-                    {inv.isDisputed && <span className="badge" style={{ marginLeft: 6 }}>disputed</span>}
-                  </td>
-                  <td>{inv.hasVariance ? "Variance" : "Matched"}</td>
-                </tr>
-              ))}
+              {invoices.data.map((inv) => {
+                const outstanding = outstandingOf(inv);
+                const canPay = has("finance.payment") && inv.approvalStatus === "approved" && !inv.isDisputed && outstanding > 0;
+                const paymentLabel = outstanding <= 0 ? "paid" : inv.payments.length > 0 ? "partially paid" : "unpaid";
+                return (
+                  <Fragment key={inv.id}>
+                    <tr>
+                      <td>{inv.supplier.name}</td>
+                      <td>{inv.po?.poNumber ?? "—"}</td>
+                      <td>{new Date(inv.invoiceDate).toLocaleDateString()}</td>
+                      <td>{inv.dueDate ? new Date(inv.dueDate).toLocaleDateString() : "—"}</td>
+                      <td>
+                        <Link to={`/purchasing/invoices/${inv.id}`}>{Number(inv.amount).toLocaleString()}</Link>
+                      </td>
+                      <td>
+                        <span className="badge">{inv.approvalStatus}</span>
+                        {isOverdue(inv) && <span className="badge" style={{ marginLeft: 6, background: "#b42318" }}>overdue</span>}
+                        {inv.isDisputed && <span className="badge" style={{ marginLeft: 6 }}>disputed</span>}
+                      </td>
+                      <td>{inv.hasVariance ? "Variance" : "Matched"}</td>
+                      <td>
+                        {canPay ? (
+                          <button
+                            className="badge"
+                            style={{ cursor: "pointer", border: "none" }}
+                            onClick={() => setPayingInvoiceId((v) => (v === inv.id ? null : inv.id))}
+                          >
+                            {paymentLabel}
+                          </button>
+                        ) : (
+                          <span className="badge">{paymentLabel}</span>
+                        )}
+                      </td>
+                    </tr>
+                    {payingInvoiceId === inv.id && (
+                      <tr>
+                        <td colSpan={8} style={{ background: "var(--panel-alt, #f6f7f9)" }}>
+                          <PayInvoicePopup
+                            invoiceId={inv.id}
+                            outstanding={outstanding}
+                            accounts={accounts.data ?? []}
+                            onCancel={() => setPayingInvoiceId(null)}
+                            onPaid={() => {
+                              setPayingInvoiceId(null);
+                              invoices.reload();
+                            }}
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
     </div>
+  );
+}
+
+function PayInvoicePopup({
+  invoiceId,
+  outstanding,
+  accounts,
+  onCancel,
+  onPaid,
+}: {
+  invoiceId: string;
+  outstanding: number;
+  accounts: Account[];
+  onCancel: () => void;
+  onPaid: () => void;
+}) {
+  const [amount, setAmount] = useState(outstanding.toFixed(2));
+  const [paidAt, setPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
+  const [paymentMethodAccountId, setPaymentMethodAccountId] = useState("");
+  const [reference, setReference] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post(`/purchasing/invoices/${invoiceId}/pay`, {
+        amount: Number(amount),
+        paidAt: new Date(paidAt).toISOString(),
+        paymentMethodAccountId,
+        reference: reference || undefined,
+      });
+      onPaid();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not record payment");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form className="panel" onSubmit={handleSubmit} style={{ margin: 0 }}>
+      <h4 style={{ marginTop: 0 }}>Record payment — outstanding {outstanding.toLocaleString()}</h4>
+      {error && <div className="error-banner">{error}</div>}
+      <div className="form-row">
+        <div className="field">
+          <label>Amount</label>
+          <input type="number" min={0} max={outstanding} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Pay from account</label>
+          <select value={paymentMethodAccountId} onChange={(e) => setPaymentMethodAccountId(e.target.value)} required>
+            <option value="">Select...</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>Paid on</label>
+          <input type="date" value={paidAt} onChange={(e) => setPaidAt(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Reference (optional)</label>
+          <input value={reference} onChange={(e) => setReference(e.target.value)} />
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="submit" disabled={submitting || !paymentMethodAccountId || Number(amount) <= 0}>
+          {submitting ? "Recording..." : "Record payment"}
+        </button>
+        <button type="button" className="secondary" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }
 

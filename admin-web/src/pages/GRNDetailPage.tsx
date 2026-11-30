@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
@@ -35,6 +35,7 @@ interface GRNLine {
   inspectionNotes: string | null;
   poLine: { id: string; po: { id: string; poNumber: string } } | null;
   lots: Lot[];
+  invoiceLines: { id: string }[];
 }
 interface GRN {
   id: string;
@@ -49,15 +50,32 @@ interface GRN {
 
 export function GRNDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { has } = useAuth();
   const grn = useFetch<GRN>(`/purchasing/grns/${id}`, [id]);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [busyLineId, setBusyLineId] = useState<string | null>(null);
+  const [creatingInvoice, setCreatingInvoice] = useState(false);
 
   if (grn.loading) return <p>Loading...</p>;
   if (!grn.data) return <p>GRN not found.</p>;
   const g = grn.data;
+  const uninvoicedCount = g.lines.filter((l) => l.invoiceLines.length === 0).length;
+
+  async function handleCreateInvoice() {
+    setError(null);
+    setSuccess(null);
+    setCreatingInvoice(true);
+    try {
+      const invoice = await api.post<{ id: string }>(`/purchasing/grns/${id}/create-invoice`, {});
+      navigate(`/purchasing/invoices/${invoice.id}`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not create invoice from this GRN");
+    } finally {
+      setCreatingInvoice(false);
+    }
+  }
 
   async function handleReverse(lineId: string) {
     const reason = window.prompt(
@@ -88,7 +106,20 @@ export function GRNDetailPage() {
       <p>
         <Link to="/purchasing">← Back to purchasing</Link>
       </p>
-      <h1>{g.grnNumber}</h1>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h1>{g.grnNumber}</h1>
+        {has("finance.payment") && (
+          <div>
+            {uninvoicedCount > 0 ? (
+              <button onClick={handleCreateInvoice} disabled={creatingInvoice}>
+                {creatingInvoice ? "Creating..." : "Create supplier invoice"}
+              </button>
+            ) : (
+              <span className="badge">Fully invoiced</span>
+            )}
+          </div>
+        )}
+      </div>
       <p>
         {g.supplier.name} · received {new Date(g.receiptDate).toLocaleDateString()}
         {g.deliveryReference && <> · ref {g.deliveryReference}</>}

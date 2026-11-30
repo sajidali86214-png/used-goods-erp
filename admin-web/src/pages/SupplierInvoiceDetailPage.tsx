@@ -1,8 +1,20 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { useParams, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
+
+interface Account {
+  id: string;
+  label: string;
+  kind: string;
+}
+interface InvoicePayment {
+  id: string;
+  amount: string;
+  paidAt: string;
+  reference: string | null;
+}
 
 interface PoLineRef {
   id: string;
@@ -27,6 +39,7 @@ interface SupplierInvoiceDetail {
   supplier: { id: string; name: string };
   po: { id: string; poNumber: string } | null;
   amount: string;
+  matchedAdvance: string;
   invoiceDate: string;
   dueDate: string | null;
   approvalStatus: string;
@@ -34,21 +47,27 @@ interface SupplierInvoiceDetail {
   hasVariance: boolean;
   isDisputed: boolean;
   lines: InvoiceLine[];
+  payments: InvoicePayment[];
 }
 
 export function SupplierInvoiceDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { has } = useAuth();
   const invoice = useFetch<SupplierInvoiceDetail>(`/purchasing/invoices/${id}`, [id]);
+  const accounts = useFetch<Account[]>("/settings/accounts");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [disputeReason, setDisputeReason] = useState("");
   const [showDispute, setShowDispute] = useState(false);
+  const [showPay, setShowPay] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   if (invoice.loading) return <p>Loading...</p>;
   if (!invoice.data) return <p>Supplier invoice not found.</p>;
   const inv = invoice.data;
+  const alreadyPaid = inv.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+  const outstanding = Number(inv.amount) - Number(inv.matchedAdvance) - alreadyPaid;
+  const canPay = has("finance.payment") && inv.approvalStatus === "approved" && !inv.isDisputed && outstanding > 0;
 
   async function handleApprove() {
     setError(null);
@@ -98,6 +117,9 @@ export function SupplierInvoiceDetailPage() {
               {showDispute ? "Cancel" : "Dispute"}
             </button>
           )}
+          {canPay && (
+            <button onClick={() => setShowPay((v) => !v)}>{showPay ? "Cancel" : "Record payment"}</button>
+          )}
         </div>
       </div>
       <p>
@@ -109,6 +131,11 @@ export function SupplierInvoiceDetailPage() {
         <span className="badge">{inv.approvalStatus}</span>
         {inv.hasVariance && <span className="badge" style={{ marginLeft: 6 }}>has variance</span>}
         {inv.isDisputed && <span className="badge" style={{ marginLeft: 6, background: "#b42318" }}>disputed</span>}
+        {inv.approvalStatus === "approved" && (
+          <span className="badge" style={{ marginLeft: 6 }}>
+            {outstanding <= 0 ? "paid" : alreadyPaid > 0 ? "partially paid" : "unpaid"}
+          </span>
+        )}
       </p>
 
       {error && <div className="error-banner">{error}</div>}
@@ -124,6 +151,44 @@ export function SupplierInvoiceDetailPage() {
           <button disabled={submitting || !disputeReason} onClick={handleDispute}>
             Confirm dispute
           </button>
+        </div>
+      )}
+
+      {showPay && (
+        <PayInvoiceForm
+          invoiceId={inv.id}
+          outstanding={outstanding}
+          accounts={accounts.data ?? []}
+          onCancel={() => setShowPay(false)}
+          onPaid={() => {
+            setShowPay(false);
+            setSuccess("Payment recorded — Dr Accounts Payable / Cr the paying account posted.");
+            invoice.reload();
+          }}
+        />
+      )}
+
+      {inv.payments.length > 0 && (
+        <div className="panel">
+          <h3>Payments</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Amount</th>
+                <th>Reference</th>
+              </tr>
+            </thead>
+            <tbody>
+              {inv.payments.map((p) => (
+                <tr key={p.id}>
+                  <td>{new Date(p.paidAt).toLocaleDateString()}</td>
+                  <td>{Number(p.amount).toLocaleString()}</td>
+                  <td>{p.reference ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
@@ -160,5 +225,85 @@ export function SupplierInvoiceDetailPage() {
         </p>
       </div>
     </div>
+  );
+}
+
+function PayInvoiceForm({
+  invoiceId,
+  outstanding,
+  accounts,
+  onCancel,
+  onPaid,
+}: {
+  invoiceId: string;
+  outstanding: number;
+  accounts: Account[];
+  onCancel: () => void;
+  onPaid: () => void;
+}) {
+  const [amount, setAmount] = useState(outstanding.toFixed(2));
+  const [paidAt, setPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
+  const [paymentMethodAccountId, setPaymentMethodAccountId] = useState("");
+  const [reference, setReference] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post(`/purchasing/invoices/${invoiceId}/pay`, {
+        amount: Number(amount),
+        paidAt: new Date(paidAt).toISOString(),
+        paymentMethodAccountId,
+        reference: reference || undefined,
+      });
+      onPaid();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not record payment");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form className="panel" onSubmit={handleSubmit}>
+      <h4 style={{ marginTop: 0 }}>Record payment — outstanding {outstanding.toLocaleString()}</h4>
+      {error && <div className="error-banner">{error}</div>}
+      <div className="form-row">
+        <div className="field">
+          <label>Amount</label>
+          <input type="number" min={0} max={outstanding} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Pay from account</label>
+          <select value={paymentMethodAccountId} onChange={(e) => setPaymentMethodAccountId(e.target.value)} required>
+            <option value="">Select...</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>Paid on</label>
+          <input type="date" value={paidAt} onChange={(e) => setPaidAt(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Reference (optional)</label>
+          <input value={reference} onChange={(e) => setReference(e.target.value)} />
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="submit" disabled={submitting || !paymentMethodAccountId || Number(amount) <= 0}>
+          {submitting ? "Recording..." : "Record payment"}
+        </button>
+        <button type="button" className="secondary" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }

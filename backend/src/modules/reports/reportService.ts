@@ -419,14 +419,24 @@ export async function getSupplierBalances() {
     const totalCredited = sumDecimal(credits.map((c) => c.amount));
     const unappliedAdvance = totalAdvancesPaid.minus(totalMatched).plus(totalCredited);
 
-    // AP visibility (Phase 1): Phase 1 has no payment-recording path yet, so
-    // an approved invoice's full amount is still outstanding — this isn't a
-    // simplification, it's just what "approved" currently means.
+    // AP visibility: an approved invoice's outstanding balance is its
+    // amount, less whatever's matched against a prepaid advance, less
+    // whatever's actually been paid in cash against it directly (same
+    // formula as supplierInvoiceService.ts's getInvoiceOutstanding).
     const approvedInvoices = invoices.filter((i) => i.approvalStatus === "approved");
-    const invoicedUnpaid = sumDecimal(approvedInvoices.map((i) => i.amount));
+    const payments = await prisma.supplierPayment.findMany({ where: { supplierId: supplier.id, invoiceId: { not: null } } });
+    const paidByInvoiceId = new Map<string, Decimal>();
+    for (const p of payments) {
+      paidByInvoiceId.set(p.invoiceId!, (paidByInvoiceId.get(p.invoiceId!) ?? new Decimal(0)).plus(p.amount));
+    }
+    const outstandingFor = (i: (typeof approvedInvoices)[number]) =>
+      i.amount.minus(i.matchedAdvance).minus(paidByInvoiceId.get(i.id) ?? new Decimal(0));
+    const invoicedUnpaid = sumDecimal(approvedInvoices.map(outstandingFor));
     const now = new Date();
     const overdueAmount = sumDecimal(
-      approvedInvoices.filter((i) => !i.isDisputed && i.dueDate && i.dueDate < now).map((i) => i.amount),
+      approvedInvoices
+        .filter((i) => !i.isDisputed && i.dueDate && i.dueDate < now && outstandingFor(i).greaterThan(0))
+        .map(outstandingFor),
     );
     const grnLinesForSupplier = await prisma.gRNLine.findMany({
       where: { grn: { supplierId: supplier.id } },
@@ -476,11 +486,11 @@ export async function getSupplierBalances() {
  * Chronological supplier statement: each advance paid and each credit
  * received (both increase the unapplied-advance balance) and each invoice
  * match (reduces it), running balance alongside — spec section 12's
- * "supplier statement". Only covers the advance/invoice-match/credit flow,
- * since that's the only supplier payment path this system actually posts;
- * a SupplierPayment record made directly against an invoice outside that
- * flow has no creation path yet, so there is nothing to omit, not a gap in
- * this statement itself.
+ * "supplier statement". The running balance (`closingUnappliedAdvance`)
+ * only covers the advance/invoice-match/credit flow; direct cash payments
+ * against an invoice settle Accounts Payable, not the unapplied-advance
+ * balance, so they're logged as informational zero-amount events below
+ * (same treatment as `invoice_approved`), not folded into the running total.
  */
 export async function getSupplierStatement(supplierId: string) {
   const supplier = await prisma.supplier.findUniqueOrThrow({ where: { id: supplierId } });
@@ -491,6 +501,7 @@ export async function getSupplierStatement(supplierId: string) {
     where: { supplierId, approvalStatus: "approved" },
     include: { po: true },
   });
+  const payments = await prisma.supplierPayment.findMany({ where: { supplierId }, include: { invoice: { include: { po: true } } } });
 
   const events = [
     ...advances.map((a) => ({
@@ -511,13 +522,18 @@ export async function getSupplierStatement(supplierId: string) {
       description: `Credit received${c.po ? ` against ${c.po.poNumber}` : ""} — ${c.reason}`,
       amount: c.amount,
     })),
-    // Phase 1 has no payment-recording path yet, so this doesn't move the
-    // unapplied-advance balance — it's informational, logged at zero amount
-    // so it shows up in the chronology without perturbing the running total.
+    // Settles Accounts Payable, not the unapplied-advance balance — logged
+    // informationally at zero amount, same treatment as invoice_approved.
     ...approvedInvoices.map((i) => ({
       date: i.approvedAt ?? i.invoiceDate,
       type: "invoice_approved" as const,
       description: `Invoice${i.po ? ` for ${i.po.poNumber}` : ""} approved — ${i.amount.toString()} now payable`,
+      amount: new Decimal(0),
+    })),
+    ...payments.map((p) => ({
+      date: p.paidAt,
+      type: "invoice_paid" as const,
+      description: `Paid${p.invoice?.po ? ` against ${p.invoice.po.poNumber}` : ""} — ${p.amount.toString()}${p.reference ? ` (${p.reference})` : ""}`,
       amount: new Decimal(0),
     })),
   ].sort((a, b) => a.date.getTime() - b.date.getTime());

@@ -297,6 +297,33 @@ export async function postSupplierInvoiceApproval(invoiceId: string, actorUserId
   });
 }
 
+/**
+ * Settles part (or all) of an approved invoice's Accounts Payable with
+ * actual cash: Dr Accounts Payable (what we owe goes down), Cr the bank/cash
+ * account the payment left from. Called by supplierInvoiceService.ts's
+ * `recordSupplierInvoicePayment`, which validates the amount against what's
+ * still actually outstanding first.
+ */
+export async function postSupplierPayment(paymentId: string, actorUserId: string) {
+  return runSerializable(async (tx) => {
+    const payment = await tx.supplierPayment.findUniqueOrThrow({ where: { id: paymentId } });
+    const pkr = await pkrCurrency(tx);
+    assertPkr(payment.currencyId, pkr.id, "postSupplierPayment");
+
+    const accountsPayable = await controlAccount(tx, "ACCOUNTS_PAYABLE");
+
+    return postBalancedWithin(tx, {
+      relatedDocumentType: "SupplierPayment",
+      relatedDocumentId: payment.id,
+      actorUserId,
+      entries: [
+        { accountId: accountsPayable.id, direction: "debit", amount: payment.amount, currencyId: pkr.id },
+        { accountId: payment.paymentMethodAccountId, direction: "credit", amount: payment.amount, currencyId: pkr.id },
+      ],
+    });
+  });
+}
+
 /** Dr the destination bank/cash account, Cr Accounts Receivable. */
 export async function postCustomerReceipt(receiptId: string, actorUserId: string) {
   return runSerializable(async (tx) => {
