@@ -23,6 +23,27 @@ interface FinancialSummary {
   supplierAdvancesOutstanding: string;
   unsoldInventoryValue: string;
 }
+interface SalesMarginSummary {
+  needsExchangeRateCount: number;
+  grossSales: string;
+  discount: string;
+  discountPercent: string;
+  shipping: string;
+  shippingPercent: string;
+  commission: string;
+  commissionPercent: string;
+  returns: string;
+  returnsPercent: string;
+  netSales: string;
+  cogs: string;
+  cogsPercent: string;
+  grossMargin: string;
+  gm1Percent: string;
+  expenses: string;
+  expensesPercent: string;
+  netMargin: string;
+  netMarginPercent: string;
+}
 interface StockAgingLine {
   productId: string;
   skuCode: string;
@@ -49,9 +70,14 @@ function fmt(n: string | number) {
   return Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 });
 }
 
+function fmtPct(n: string | number) {
+  return `${Number(n).toFixed(1)}%`;
+}
+
 export function ReportsPage() {
   const { has } = useAuth();
   const financial = useFetch<FinancialSummary>(has("profit.view") ? "/reports/financial-summary" : null);
+  const margin = useFetch<SalesMarginSummary>(has("profit.view") ? "/reports/sales-margin-summary" : null);
   const valuation = useFetch<InventoryValuation>(has("cost.view") ? "/reports/inventory-valuation" : null);
   const aging = useFetch<StockAgingLine[]>(has("stock.count") ? "/reports/stock-aging" : null);
   const supplierBalances = useFetch<SupplierBalanceLine[]>(
@@ -80,6 +106,31 @@ export function ReportsPage() {
       ],
     );
     downloadCsv(`financial-summary-${new Date().toISOString().slice(0, 10)}.csv`, csv);
+  }
+
+  function downloadSalesMargin() {
+    if (!margin.data) return;
+    const m = margin.data;
+    const csv = toCsv(
+      [
+        { label: "Gross sales", value: m.grossSales, pct: "" },
+        { label: "Discount", value: m.discount, pct: m.discountPercent },
+        { label: "Shipping", value: m.shipping, pct: m.shippingPercent },
+        { label: "Commission", value: m.commission, pct: m.commissionPercent },
+        { label: "Returns", value: m.returns, pct: m.returnsPercent },
+        { label: "Net sales", value: m.netSales, pct: "" },
+        { label: "Cost of goods sold (est.)", value: m.cogs, pct: m.cogsPercent },
+        { label: "Gross margin (GM1)", value: m.grossMargin, pct: m.gm1Percent },
+        { label: "Expenses", value: m.expenses, pct: m.expensesPercent },
+        { label: "Net margin", value: m.netMargin, pct: m.netMarginPercent },
+      ],
+      [
+        { header: "Line", value: (r) => r.label },
+        { header: "Amount (PKR)", value: (r) => r.value },
+        { header: "% ", value: (r) => r.pct },
+      ],
+    );
+    downloadCsv(`sales-margin-${new Date().toISOString().slice(0, 10)}.csv`, csv);
   }
 
   function downloadInventoryValuation() {
@@ -115,6 +166,47 @@ export function ReportsPage() {
               <tr><td>Receivables outstanding</td><td>{fmt(financial.data.receivables)}</td></tr>
               <tr><td>Supplier advances outstanding</td><td>{fmt(financial.data.supplierAdvancesOutstanding)}</td></tr>
               <tr><td>Unsold inventory value</td><td>{fmt(financial.data.unsoldInventoryValue)}</td></tr>
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {margin.data && (
+        <div className="panel">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <h3 style={{ margin: 0 }}>Sales margin breakdown (booked orders, all time, PKR)</h3>
+            <button className="secondary" onClick={downloadSalesMargin}>
+              Download CSV
+            </button>
+          </div>
+          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+            Every order line counts at its full price as soon as it's booked — this is different from "Financial summary" above, which only
+            recognizes revenue once a line is actually dispatched. Cost of goods sold here is each line's quantity × that product's average
+            landed cost, since an undispatched line has no real cost consumed yet — so this is the expected margin on what's been booked, not
+            realized profit.
+            {margin.data.needsExchangeRateCount > 0 && (
+              <> {margin.data.needsExchangeRateCount} order(s) with no exchange rate set are excluded from these totals.</>
+            )}
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th></th>
+                <th>Amount (PKR)</th>
+                <th>% of gross sales</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Gross sales</strong></td><td><strong>{fmt(margin.data.grossSales)}</strong></td><td></td></tr>
+              <tr><td>Discount</td><td>{fmt(margin.data.discount)}</td><td>{fmtPct(margin.data.discountPercent)}</td></tr>
+              <tr><td>Shipping</td><td>{fmt(margin.data.shipping)}</td><td>{fmtPct(margin.data.shippingPercent)}</td></tr>
+              <tr><td>Commission</td><td>{fmt(margin.data.commission)}</td><td>{fmtPct(margin.data.commissionPercent)}</td></tr>
+              <tr><td>Returns</td><td>{fmt(margin.data.returns)}</td><td>{fmtPct(margin.data.returnsPercent)}</td></tr>
+              <tr><td><strong>Net sales</strong></td><td><strong>{fmt(margin.data.netSales)}</strong></td><td></td></tr>
+              <tr><td>Cost of goods sold (est.)</td><td>{fmt(margin.data.cogs)}</td><td>{fmtPct(margin.data.cogsPercent)}</td></tr>
+              <tr><td><strong>Gross margin (GM1)</strong></td><td><strong>{fmt(margin.data.grossMargin)}</strong></td><td><strong>{fmtPct(margin.data.gm1Percent)}</strong></td></tr>
+              <tr><td>Expenses</td><td>{fmt(margin.data.expenses)}</td><td>{fmtPct(margin.data.expensesPercent)}</td></tr>
+              <tr><td><strong>Net margin</strong></td><td><strong>{fmt(margin.data.netMargin)}</strong></td><td><strong>{fmtPct(margin.data.netMarginPercent)}</strong></td></tr>
             </tbody>
           </table>
         </div>

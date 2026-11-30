@@ -795,3 +795,118 @@ export async function getFinancialSummary(params: { from?: Date; to?: Date }) {
     unsoldInventoryValue: inventoryValuation.totalValue,
   };
 }
+
+/** Weighted-average landed unit cost per product, from each product's own root (non-split) cost layers — the actual cost basis received, not a current remaining-stock snapshot that goes blank once a product sells out. */
+async function averageUnitCostByProduct(): Promise<Map<string, Decimal>> {
+  const layers = await prisma.costLayer.findMany({
+    where: { splitFromLayerId: null },
+    include: { lot: { select: { productId: true } } },
+  });
+  const totals = new Map<string, { qty: Decimal; cost: Decimal }>();
+  for (const layer of layers) {
+    const bucket = totals.get(layer.lot.productId) ?? { qty: new Decimal(0), cost: new Decimal(0) };
+    bucket.qty = bucket.qty.plus(layer.quantityOriginal);
+    bucket.cost = bucket.cost.plus(layer.quantityOriginal.times(layer.unitCost));
+    totals.set(layer.lot.productId, bucket);
+  }
+  const result = new Map<string, Decimal>();
+  for (const [productId, { qty, cost }] of totals) {
+    if (qty.greaterThan(0)) result.set(productId, cost.div(qty));
+  }
+  return result;
+}
+
+/**
+ * The "I received an order worth X, here's what came out of it" view —
+ * deliberately different from getFinancialSummary, which only recognizes
+ * revenue/COGS once a line is actually dispatched. This one is booked-order
+ * value: every sales order line counts immediately at its own gross
+ * (quantity × price, before discount), then discount/shipping/commission/
+ * returns are peeled off step by step, matching how the business actually
+ * thinks about a sale rather than when the ledger recognizes it. COGS here
+ * is an ESTIMATE (each line's quantity × that product's average landed
+ * cost) since an undispatched line has no real cost layer consumed yet —
+ * this is forecast margin on bookings, not realized/ledger profit.
+ */
+export async function getSalesMarginSummary(params: { from?: Date; to?: Date }) {
+  const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
+  const orders = await prisma.salesOrder.findMany({
+    where: { status: { not: "cancelled" }, createdAt: { gte: params.from, lte: params.to } },
+    include: { lines: true },
+  });
+  const avgCostByProduct = await averageUnitCostByProduct();
+
+  let grossSales = new Decimal(0);
+  let discount = new Decimal(0);
+  let shipping = new Decimal(0);
+  let commission = new Decimal(0);
+  let returns = new Decimal(0);
+  let cogs = new Decimal(0);
+  let needsExchangeRateCount = 0;
+
+  for (const order of orders) {
+    const summary = computeOrderCostSummary(order);
+    const grossLineTotal = summary.subtotal.plus(summary.discountTotal); // discount added back: subtotal is already net of it
+    // amount=1 is a trick to get the plain rate multiplier out of the same
+    // tested helper everywhere else uses — PKR gives back 1, a locked
+    // non-PKR snapshot gives back its rate, no snapshot gives back null.
+    const rate = await convertOrderAmountToPkr({
+      currencyId: order.currencyId,
+      exchangeRateSnapshotId: order.exchangeRateSnapshotId,
+      amount: new Decimal(1),
+      pkrCurrencyId: pkr.id,
+    });
+    if (rate === null) {
+      needsExchangeRateCount += 1;
+      continue;
+    }
+
+    grossSales = grossSales.plus(grossLineTotal.times(rate));
+    discount = discount.plus(summary.discountTotal.times(rate));
+    shipping = shipping.plus(summary.shippingTotal.times(rate));
+    commission = commission.plus(summary.commissionAmount.times(rate));
+    returns = returns.plus((order.refundAmount ?? new Decimal(0)).times(rate));
+
+    // COGS is always PKR already (landed cost is locked in PKR at receipt), so it's never rate-converted.
+    for (const line of order.lines) {
+      const avgCost = avgCostByProduct.get(line.productId) ?? new Decimal(0);
+      cogs = cogs.plus(line.quantity.times(avgCost));
+    }
+  }
+
+  const netSales = grossSales.minus(discount).minus(shipping).minus(commission).minus(returns);
+  const grossMargin = netSales.minus(cogs);
+  const gm1Percent = netSales.greaterThan(0) ? grossMargin.div(netSales).times(100) : new Decimal(0);
+
+  const opex = await sumEntriesForAccountCode("OPERATING_EXPENSES", params);
+  const bankCharges = await sumEntriesForAccountCode("BANK_CHARGES", params);
+  const expenses = opex.debits.plus(bankCharges.debits);
+  const netMargin = grossMargin.minus(expenses);
+  const netMarginPercent = netSales.greaterThan(0) ? netMargin.div(netSales).times(100) : new Decimal(0);
+
+  const pct = (amount: Decimal) => (grossSales.greaterThan(0) ? amount.div(grossSales).times(100) : new Decimal(0));
+
+  return {
+    periodFrom: params.from ?? null,
+    periodTo: params.to ?? null,
+    needsExchangeRateCount,
+    grossSales,
+    discount,
+    discountPercent: pct(discount),
+    shipping,
+    shippingPercent: pct(shipping),
+    commission,
+    commissionPercent: pct(commission),
+    returns,
+    returnsPercent: pct(returns),
+    netSales,
+    cogs,
+    cogsPercent: pct(cogs),
+    grossMargin,
+    gm1Percent,
+    expenses,
+    expensesPercent: netSales.greaterThan(0) ? expenses.div(netSales).times(100) : new Decimal(0),
+    netMargin,
+    netMarginPercent,
+  };
+}

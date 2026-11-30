@@ -12,6 +12,7 @@ import {
   getPendingReturns,
   getPendingRefunds,
   getFinancialSummary,
+  getSalesMarginSummary,
   getStockAging,
   getSupplierBalances,
   getSupplierStatement,
@@ -121,6 +122,14 @@ export async function reportRoutes(app: FastifyInstance) {
         return getConsolidatedFinancialSummary(params);
       }
       return getFinancialSummary(params);
+    },
+  );
+  app.get(
+    "/reports/sales-margin-summary",
+    { preHandler: requirePermission("profit.view") },
+    async (request) => {
+      const { from, to } = request.query as { from?: string; to?: string };
+      return getSalesMarginSummary({ from: from ? new Date(from) : undefined, to: to ? new Date(to) : undefined });
     },
   );
   app.get(
