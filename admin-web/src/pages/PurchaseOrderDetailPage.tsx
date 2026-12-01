@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
@@ -83,7 +83,9 @@ function lineTotal(l: { orderedQty: string; unitPrice: string; discount?: string
 
 export function PurchaseOrderDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { has } = useAuth();
+  const [deleting, setDeleting] = useState(false);
   const po = useFetch<PurchaseOrder>(`/purchasing/orders/${id}`, [id]);
   const status = useFetch<POStatus>(`/purchasing/orders/${id}/status`, [id]);
   const amendments = useFetch<AmendmentEvent[]>(`/purchasing/orders/${id}/amendments`, [id]);
@@ -114,6 +116,19 @@ export function PurchaseOrderDetailPage() {
       reloadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not approve PO");
+    }
+  }
+
+  async function handleDelete() {
+    if (!window.confirm(`Permanently delete ${o.poNumber}? This cannot be undone — it also removes any GRNs, stock, and supplier invoices created from it.`)) return;
+    setError(null);
+    setDeleting(true);
+    try {
+      await api.delete(`/purchasing/orders/${id}`);
+      navigate("/purchasing");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not delete this purchase order");
+      setDeleting(false);
     }
   }
 

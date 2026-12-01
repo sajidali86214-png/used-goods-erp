@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { Fragment, useState, type FormEvent } from "react";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
 import { downloadCsv, toCsv } from "../lib/csv";
 import { useDraft } from "../lib/useDraft";
 import { DraftStatus } from "../components/DraftStatus";
+import { useAuth } from "../auth/AuthContext";
 
 interface Account {
   id: string;
@@ -498,6 +499,10 @@ function ReceiptForm({ accounts, currencies }: { accounts: Account[]; currencies
 }
 
 function AccountBalances({ accounts }: { accounts: Account[] }) {
+  const { has } = useAuth();
+  const [adjustingId, setAdjustingId] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
   return (
     <div className="panel">
       <table>
@@ -506,11 +511,34 @@ function AccountBalances({ accounts }: { accounts: Account[] }) {
             <th>Account</th>
             <th>Kind</th>
             <th>Balance</th>
+            {has("finance.adjust") && <th></th>}
           </tr>
         </thead>
         <tbody>
           {accounts.map((a) => (
-            <BalanceRow key={a.id} account={a} />
+            <Fragment key={a.id}>
+              <BalanceRow
+                account={a}
+                reloadKey={reloadKey}
+                canAdjust={has("finance.adjust")}
+                onAdjustClick={() => setAdjustingId((v) => (v === a.id ? null : a.id))}
+              />
+              {adjustingId === a.id && (
+                <tr>
+                  <td colSpan={4} style={{ background: "var(--panel-alt, #f6f7f9)" }}>
+                    <ManualAdjustmentForm
+                      account={a}
+                      accounts={accounts}
+                      onCancel={() => setAdjustingId(null)}
+                      onPosted={() => {
+                        setAdjustingId(null);
+                        setReloadKey((k) => k + 1);
+                      }}
+                    />
+                  </td>
+                </tr>
+              )}
+            </Fragment>
           ))}
         </tbody>
       </table>
@@ -518,13 +546,118 @@ function AccountBalances({ accounts }: { accounts: Account[] }) {
   );
 }
 
-function BalanceRow({ account }: { account: Account }) {
-  const balance = useFetch<{ balance: string }>(`/finance/accounts/${account.id}/balance`);
+function BalanceRow({
+  account,
+  reloadKey,
+  canAdjust,
+  onAdjustClick,
+}: {
+  account: Account;
+  reloadKey: number;
+  canAdjust: boolean;
+  onAdjustClick: () => void;
+}) {
+  const balance = useFetch<{ balance: string }>(`/finance/accounts/${account.id}/balance`, [reloadKey]);
   return (
     <tr>
       <td>{account.label}</td>
       <td>{account.kind}</td>
       <td>{balance.data ? Number(balance.data.balance).toLocaleString() : "..."}</td>
+      {canAdjust && (
+        <td>
+          <button className="secondary" onClick={onAdjustClick}>
+            Adjust
+          </button>
+        </td>
+      )}
     </tr>
+  );
+}
+
+function ManualAdjustmentForm({
+  account,
+  accounts,
+  onCancel,
+  onPosted,
+}: {
+  account: Account;
+  accounts: Account[];
+  onCancel: () => void;
+  onPosted: () => void;
+}) {
+  const [direction, setDirection] = useState<"debit" | "credit">("debit");
+  const [amount, setAmount] = useState("");
+  const [counterAccountId, setCounterAccountId] = useState("");
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post(`/finance/accounts/${account.id}/adjust`, {
+        counterAccountId,
+        direction,
+        amount: Number(amount),
+        currencyId: account.currencyId,
+        reason,
+      });
+      onPosted();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not post this adjustment");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form className="panel" onSubmit={handleSubmit} style={{ margin: 0 }}>
+      <h4 style={{ marginTop: 0 }}>Adjust "{account.label}"</h4>
+      <p style={{ color: "var(--text-muted)", fontSize: 12 }}>
+        Posts a real, balanced correction entry — never edits a stored balance directly. Pick the other account the difference is offset
+        against (e.g. Owner's Equity for an opening-balance correction).
+      </p>
+      {error && <div className="error-banner">{error}</div>}
+      <div className="form-row">
+        <div className="field">
+          <label>Direction on "{account.label}"</label>
+          <select value={direction} onChange={(e) => setDirection(e.target.value as "debit" | "credit")}>
+            <option value="debit">Debit (increase if asset/expense)</option>
+            <option value="credit">Credit (increase if liability/equity/revenue)</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Amount</label>
+          <input type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Offset against</label>
+          <select value={counterAccountId} onChange={(e) => setCounterAccountId(e.target.value)} required>
+            <option value="">Select...</option>
+            {accounts
+              .filter((a) => a.id !== account.id)
+              .map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.label}
+                </option>
+              ))}
+          </select>
+        </div>
+      </div>
+      <div className="field">
+        <label>Reason (required, audited)</label>
+        <input value={reason} onChange={(e) => setReason(e.target.value)} required />
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="submit" disabled={submitting || !counterAccountId || !reason || Number(amount) <= 0}>
+          {submitting ? "Posting..." : "Post adjustment"}
+        </button>
+        <button type="button" className="secondary" onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
   );
 }

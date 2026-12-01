@@ -34,6 +34,8 @@ export const PERMISSIONS = [
   "branch.manage",
   "reports.consolidated.view",
   "invoice.approve",
+  "record.delete",
+  "finance.adjust",
 ] as const;
 
 export type PermissionCode = (typeof PERMISSIONS)[number];

@@ -38,6 +38,8 @@ A user may hold multiple roles; effective permission = union across roles. Owner
 | `branch.manage` | Create/deactivate branches, assign/move a user's branch |
 | `reports.consolidated.view` | View all-branches-combined reports, not just the viewer's own branch |
 | `invoice.approve` | Approve a supplier invoice (posts Dr GRNI / Cr Accounts Payable) — distinct from `finance.payment`, which only records/enters things |
+| `record.delete` | Permanently delete a sales order, GRN, purchase order, or supplier invoice and everything tied to it — owner-only, no undo |
+| `finance.adjust` | Post a manual balancing journal entry directly against an account to correct its balance — owner-only |
 
 ## Role → permission defaults
 
@@ -71,6 +73,8 @@ A user may hold multiple roles; effective permission = union across roles. Owner
 | user.manage | ✓ | | | | | | |
 | settings.manage | ✓ | ✓ | | | | | |
 | audit.view | ✓ | ✓ | | | | | ✓ |
+| record.delete | ✓ | | | | | | |
+| finance.adjust | ✓ | | | | | | |
 
 Notes:
 - Owner self-approving a refund/threshold must still write an `Approval` row with `isSelfApproval = true` — never silently skipped (spec section 13).

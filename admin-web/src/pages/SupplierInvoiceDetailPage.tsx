@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
@@ -52,6 +52,7 @@ interface SupplierInvoiceDetail {
 
 export function SupplierInvoiceDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { has } = useAuth();
   const invoice = useFetch<SupplierInvoiceDetail>(`/purchasing/invoices/${id}`, [id]);
   const accounts = useFetch<Account[]>("/settings/accounts");
@@ -61,6 +62,7 @@ export function SupplierInvoiceDetailPage() {
   const [showDispute, setShowDispute] = useState(false);
   const [showPay, setShowPay] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   if (invoice.loading) return <p>Loading...</p>;
   if (!invoice.data) return <p>Supplier invoice not found.</p>;
@@ -99,6 +101,19 @@ export function SupplierInvoiceDetailPage() {
     }
   }
 
+  async function handleDelete() {
+    if (!window.confirm("Permanently delete this supplier invoice? This cannot be undone — it removes its payments and ledger entries too.")) return;
+    setError(null);
+    setDeleting(true);
+    try {
+      await api.delete(`/purchasing/invoices/${id}`);
+      navigate("/purchasing/invoices");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not delete this invoice");
+      setDeleting(false);
+    }
+  }
+
   return (
     <div>
       <p>
@@ -119,6 +134,11 @@ export function SupplierInvoiceDetailPage() {
           )}
           {canPay && (
             <button onClick={() => setShowPay((v) => !v)}>{showPay ? "Cancel" : "Record payment"}</button>
+          )}
+          {has("record.delete") && (
+            <button className="secondary" onClick={handleDelete} disabled={deleting}>
+              {deleting ? "Deleting..." : "Delete invoice"}
+            </button>
           )}
         </div>
       </div>

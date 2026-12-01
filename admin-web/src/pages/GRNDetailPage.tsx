@@ -57,6 +57,7 @@ export function GRNDetailPage() {
   const [success, setSuccess] = useState<string | null>(null);
   const [busyLineId, setBusyLineId] = useState<string | null>(null);
   const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   if (grn.loading) return <p>Loading...</p>;
   if (!grn.data) return <p>GRN not found.</p>;
@@ -74,6 +75,19 @@ export function GRNDetailPage() {
       setError(err instanceof ApiError ? err.message : "Could not create invoice from this GRN");
     } finally {
       setCreatingInvoice(false);
+    }
+  }
+
+  async function handleDelete() {
+    if (!window.confirm(`Permanently delete ${g.grnNumber}? This cannot be undone — it removes its stock, lots, and GRNI ledger entries.`)) return;
+    setError(null);
+    setDeleting(true);
+    try {
+      await api.delete(`/purchasing/grns/${id}`);
+      navigate("/purchasing");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not delete this GRN");
+      setDeleting(false);
     }
   }
 
@@ -108,17 +122,21 @@ export function GRNDetailPage() {
       </p>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <h1>{g.grnNumber}</h1>
-        {has("finance.payment") && (
-          <div>
-            {uninvoicedCount > 0 ? (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          {has("finance.payment") &&
+            (uninvoicedCount > 0 ? (
               <button onClick={handleCreateInvoice} disabled={creatingInvoice}>
                 {creatingInvoice ? "Creating..." : "Create supplier invoice"}
               </button>
             ) : (
               <span className="badge">Fully invoiced</span>
-            )}
-          </div>
-        )}
+            ))}
+          {has("record.delete") && (
+            <button className="secondary" onClick={handleDelete} disabled={deleting}>
+              {deleting ? "Deleting..." : "Delete GRN"}
+            </button>
+          )}
+        </div>
       </div>
       <p>
         {g.supplier.name} · received {new Date(g.receiptDate).toLocaleDateString()}

@@ -17,6 +17,7 @@ import {
 } from "./ledgerService.js";
 import { lockPeriod, reopenPeriod } from "./periodLockService.js";
 import { getAccountStatement } from "./financeStatementService.js";
+import { postManualAdjustment } from "../admin/deletionService.js";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal } from "../../lib/money.js";
 
@@ -292,6 +293,29 @@ export async function financeRoutes(app: FastifyInstance) {
       const { id } = request.params as { id: string };
       const { from, to } = request.query as { from?: string; to?: string };
       return getAccountStatement({ accountId: id, from: from ? new Date(from) : undefined, to: to ? new Date(to) : undefined });
+    },
+  );
+
+  app.post(
+    "/finance/accounts/:id/adjust",
+    { preHandler: requirePermission("finance.adjust") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = z
+        .object({
+          counterAccountId: z.string().uuid(),
+          direction: z.enum(["debit", "credit"]),
+          amount: z.number().positive(),
+          currencyId: z.string().uuid(),
+          reason: z.string().min(1),
+        })
+        .parse(request.body);
+      try {
+        const result = await postManualAdjustment({ accountId: id, actorUserId: request.authUser!.id, ...body });
+        return reply.code(201).send(result);
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_adjust" });
+      }
     },
   );
 

@@ -23,6 +23,7 @@ import { createRefund, markRefundPaid } from "./refundService.js";
 import { recordSalesOrderPayment, recordSalesOrderRefund } from "../finance/paymentService.js";
 import { autoFulfilAndDispatchOrder } from "./fulfilmentAutomationService.js";
 import { postSaleDispatch } from "../finance/ledgerService.js";
+import { deleteSalesOrder } from "../admin/deletionService.js";
 import { prisma } from "../../lib/prisma.js";
 
 const createOrderSchema = z.object({
@@ -322,6 +323,20 @@ export async function salesRoutes(app: FastifyInstance) {
       const body = updateOrderSchema.parse(request.body);
       const order = await updateOrder(id, body);
       return reply.send({ ...order, costSummary: computeOrderCostSummary(order) });
+    },
+  );
+
+  app.delete(
+    "/sales/orders/:id",
+    { preHandler: requirePermission("record.delete") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        await deleteSalesOrder(id);
+        return reply.code(204).send();
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_delete" });
+      }
     },
   );
 

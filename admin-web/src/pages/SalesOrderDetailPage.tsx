@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
@@ -112,6 +112,7 @@ interface AllocationCandidate {
 
 export function SalesOrderDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { has } = useAuth();
   const order = useFetch<OrderDetail>(`/sales/orders/${id}`);
   const grades = useFetch<Grade[]>("/settings/grades");
@@ -216,6 +217,19 @@ export function SalesOrderDetailPage() {
     }
   }
 
+  async function handleDelete() {
+    if (!window.confirm(`Permanently delete order ${o.orderNumber}? This cannot be undone — it removes every shipment, payment, and ledger entry tied to it.`)) return;
+    setError(null);
+    setBusy("delete");
+    try {
+      await api.delete(`/sales/orders/${id}`);
+      navigate("/sales");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not delete this order");
+      setBusy(null);
+    }
+  }
+
   async function handleDispatchPick(pick: PickAllocation) {
     setError(null);
     setBusy(pick.id);
@@ -236,9 +250,16 @@ export function SalesOrderDetailPage() {
       </p>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <h1>{o.orderNumber}</h1>
-        {o.paymentStatus === "unpaid" && has("order.create") && !editing && (
-          <button onClick={() => setEditing(true)}>Edit order</button>
-        )}
+        <div style={{ display: "flex", gap: 8 }}>
+          {o.paymentStatus === "unpaid" && has("order.create") && !editing && (
+            <button onClick={() => setEditing(true)}>Edit order</button>
+          )}
+          {has("record.delete") && (
+            <button className="secondary" onClick={handleDelete} disabled={busy === "delete"}>
+              {busy === "delete" ? "Deleting..." : "Delete order"}
+            </button>
+          )}
+        </div>
       </div>
       {o.externalOrderId && (
         <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Platform order #: {o.externalOrderId}</p>

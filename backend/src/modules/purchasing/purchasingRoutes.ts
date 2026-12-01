@@ -25,6 +25,7 @@ import {
   recordSupplierInvoicePayment,
   getUninvoicedGrnLines,
 } from "./supplierInvoiceService.js";
+import { deleteGRN, deletePurchaseOrder, deleteSupplierInvoice } from "../admin/deletionService.js";
 import { prisma } from "../../lib/prisma.js";
 
 const createPOSchema = z.object({
@@ -342,6 +343,48 @@ export async function purchasingRoutes(app: FastifyInstance) {
       const body = createGRNSchema.parse(request.body);
       const grn = await createGRN({ ...body, receivingUserId: request.authUser!.id });
       return reply.code(201).send(grn);
+    },
+  );
+
+  app.delete(
+    "/purchasing/grns/:id",
+    { preHandler: requirePermission("record.delete") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        await deleteGRN(id);
+        return reply.code(204).send();
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_delete" });
+      }
+    },
+  );
+
+  app.delete(
+    "/purchasing/orders/:id",
+    { preHandler: requirePermission("record.delete") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        await deletePurchaseOrder(id);
+        return reply.code(204).send();
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_delete" });
+      }
+    },
+  );
+
+  app.delete(
+    "/purchasing/invoices/:id",
+    { preHandler: requirePermission("record.delete") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        await deleteSupplierInvoice(id);
+        return reply.code(204).send();
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_delete" });
+      }
     },
   );
 
