@@ -18,8 +18,18 @@ import {
 import { lockPeriod, reopenPeriod } from "./periodLockService.js";
 import { getAccountStatement } from "./financeStatementService.js";
 import { postManualAdjustment } from "../admin/deletionService.js";
+import { mediaUrl } from "../media/storage.js";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal } from "../../lib/money.js";
+
+/** receiptMediaAssetId is a plain reference (no Prisma relation), so attaching a viewable URL needs its own batch lookup rather than an `include`. */
+async function attachReceiptUrls<T extends { receiptMediaAssetId: string | null }>(rows: T[]): Promise<(T & { receiptUrl: string | null })[]> {
+  const ids = [...new Set(rows.map((r) => r.receiptMediaAssetId).filter((id): id is string => !!id))];
+  if (ids.length === 0) return rows.map((r) => ({ ...r, receiptUrl: null }));
+  const assets = await prisma.mediaAsset.findMany({ where: { id: { in: ids } } });
+  const urlById = new Map(assets.map((a) => [a.id, mediaUrl(a.storageKey)]));
+  return rows.map((r) => ({ ...r, receiptUrl: r.receiptMediaAssetId ? (urlById.get(r.receiptMediaAssetId) ?? null) : null }));
+}
 
 const lockRateSchema = z.object({
   fromCurrencyId: z.string().uuid(),
@@ -75,6 +85,7 @@ const createExpenseSchema = z.object({
   accountId: z.string().uuid(),
   relatedOrderId: z.string().uuid().optional(),
   relatedLotId: z.string().uuid().optional(),
+  receiptMediaAssetId: z.string().optional(),
 });
 
 export async function financeRoutes(app: FastifyInstance) {
@@ -102,12 +113,13 @@ export async function financeRoutes(app: FastifyInstance) {
     { preHandler: requirePermission("finance.report.view") },
     async (request) => {
       const { paymentStatus } = request.query as { paymentStatus?: string };
-      return prisma.expense.findMany({
+      const expenses = await prisma.expense.findMany({
         where: paymentStatus ? { paymentStatus } : undefined,
         include: { account: true },
         orderBy: { date: "desc" },
         take: 200,
       });
+      return attachReceiptUrls(expenses);
     },
   );
 

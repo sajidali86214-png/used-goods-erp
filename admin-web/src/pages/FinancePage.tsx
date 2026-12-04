@@ -5,6 +5,7 @@ import { downloadCsv, toCsv } from "../lib/csv";
 import { useDraft } from "../lib/useDraft";
 import { DraftStatus } from "../components/DraftStatus";
 import { useAuth } from "../auth/AuthContext";
+import { PhotoCapture, PhotoThumbnails, type UploadedPhoto } from "../components/PhotoCapture";
 
 interface Account {
   id: string;
@@ -27,7 +28,7 @@ interface Order {
 }
 
 export function FinancePage() {
-  const [tab, setTab] = useState<"expenses" | "receipts" | "balances" | "ledger">("expenses");
+  const [tab, setTab] = useState<"expenses" | "expense-detail" | "receipts" | "balances" | "ledger">("expenses");
   const accounts = useFetch<Account[]>("/settings/accounts");
   const currencies = useFetch<Currency[]>("/settings/currencies");
 
@@ -37,6 +38,9 @@ export function FinancePage() {
       <div className="tabs">
         <button className={tab === "expenses" ? "active" : ""} onClick={() => setTab("expenses")}>
           Expenses
+        </button>
+        <button className={tab === "expense-detail" ? "active" : ""} onClick={() => setTab("expense-detail")}>
+          Expense Detail
         </button>
         <button className={tab === "receipts" ? "active" : ""} onClick={() => setTab("receipts")}>
           Customer Receipts
@@ -55,6 +59,7 @@ export function FinancePage() {
           <UnpaidExpensesPanel accounts={accounts.data ?? []} />
         </>
       )}
+      {tab === "expense-detail" && <ExpenseDetailTab />}
       {tab === "receipts" && <ReceiptForm accounts={accounts.data ?? []} currencies={currencies.data ?? []} />}
       {tab === "balances" && <AccountBalances accounts={accounts.data ?? []} />}
       {tab === "ledger" && <LedgerTab accounts={accounts.data ?? []} />}
@@ -233,6 +238,7 @@ function emptyExpenseDraft(): ExpenseDraft {
 }
 
 function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies: Currency[] }) {
+  const { has } = useAuth();
   const categories = useFetch<ExpenseCategory[]>("/settings/expense-categories");
   const [draft, setDraft, clearDraft, draftSavedAt] = useDraft<ExpenseDraft>("new-expense", emptyExpenseDraft());
   const { categoryId, accountId, currencyId, amount, paymentStatus } = draft;
@@ -243,6 +249,27 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
   const setPaymentStatus = (v: "paid" | "unpaid") => setDraft((d) => ({ ...d, paymentStatus: v }));
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [showNewCategory, setShowNewCategory] = useState(false);
+  const [newCategoryLabel, setNewCategoryLabel] = useState("");
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [receipt, setReceipt] = useState<UploadedPhoto | null>(null);
+
+  async function handleAddCategory() {
+    if (!newCategoryLabel.trim()) return;
+    setAddingCategory(true);
+    setError(null);
+    try {
+      const created = await api.post<ExpenseCategory>("/settings/expense-categories", { label: newCategoryLabel.trim() });
+      await categories.reload();
+      setCategoryId(created.id);
+      setNewCategoryLabel("");
+      setShowNewCategory(false);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not add category");
+    } finally {
+      setAddingCategory(false);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -257,6 +284,7 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
         amount: Number(amount),
         paymentStatus,
         accountId,
+        receiptMediaAssetId: receipt?.id,
       });
       setSuccess(
         paymentStatus === "paid"
@@ -264,6 +292,7 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
           : "Unpaid expense recorded — posted to Accounts Payable, no cash moved yet.",
       );
       clearDraft();
+      setReceipt(null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not record expense");
     }
@@ -288,6 +317,29 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
               </option>
             ))}
           </select>
+          {has("settings.manage") && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ marginTop: 6, fontSize: 12, padding: "3px 8px" }}
+              onClick={() => setShowNewCategory((v) => !v)}
+            >
+              {showNewCategory ? "Cancel" : "+ Add new category"}
+            </button>
+          )}
+          {showNewCategory && (
+            <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+              <input
+                value={newCategoryLabel}
+                onChange={(e) => setNewCategoryLabel(e.target.value)}
+                placeholder="e.g. Vehicle Maintenance"
+                style={{ flex: 1 }}
+              />
+              <button type="button" disabled={addingCategory || !newCategoryLabel.trim()} onClick={handleAddCategory}>
+                {addingCategory ? "Adding..." : "Add"}
+              </button>
+            </div>
+          )}
         </div>
         <div className="field">
           <label>Status</label>
@@ -324,6 +376,11 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
           <label>Amount</label>
           <input type="number" value={amount} onChange={(e) => setAmount(e.target.value)} required min={0} step="0.01" />
         </div>
+      </div>
+      <div className="field">
+        <label>Receipt / invoice (optional)</label>
+        <PhotoCapture kind="attachment" label={receipt ? "Replace photo" : "Attach receipt photo"} onUploaded={setReceipt} />
+        <PhotoThumbnails photos={receipt ? [receipt] : []} onRemove={() => setReceipt(null)} />
       </div>
       <button type="submit">{paymentStatus === "paid" ? "Record expense" : "Record as unpaid"}</button>
     </form>
@@ -405,6 +462,65 @@ function UnpaidExpensesPanel({ accounts }: { accounts: Account[] }) {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+interface ExpenseDetail {
+  id: string;
+  date: string;
+  amount: string;
+  currencyId: string;
+  categoryId: string;
+  paymentStatus: string;
+  account: { label: string };
+  receiptUrl: string | null;
+}
+
+function ExpenseDetailTab() {
+  const expenses = useFetch<ExpenseDetail[]>("/finance/expenses");
+  const categories = useFetch<ExpenseCategory[]>("/settings/expense-categories");
+  const categoryLabel = (id: string) => categories.data?.find((c) => c.id === id)?.label ?? id;
+
+  return (
+    <div className="panel">
+      <h3 style={{ marginTop: 0 }}>All expenses</h3>
+      {expenses.loading && <p>Loading...</p>}
+      {expenses.data && expenses.data.length === 0 && <p style={{ color: "var(--text-muted)" }}>No expenses recorded yet.</p>}
+      {expenses.data && expenses.data.length > 0 && (
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Category</th>
+              <th>Amount</th>
+              <th>Status</th>
+              <th>Account</th>
+              <th>Receipt</th>
+            </tr>
+          </thead>
+          <tbody>
+            {expenses.data.map((e) => (
+              <tr key={e.id}>
+                <td>{new Date(e.date).toLocaleDateString()}</td>
+                <td>{categoryLabel(e.categoryId)}</td>
+                <td>{Number(e.amount).toLocaleString()}</td>
+                <td><span className="badge">{e.paymentStatus}</span></td>
+                <td>{e.account.label}</td>
+                <td>
+                  {e.receiptUrl ? (
+                    <a href={e.receiptUrl} target="_blank" rel="noreferrer">
+                      View
+                    </a>
+                  ) : (
+                    <span style={{ color: "var(--text-muted)" }}>—</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }

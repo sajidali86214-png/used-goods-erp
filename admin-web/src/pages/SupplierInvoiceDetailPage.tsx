@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
+import { PhotoCapture, PhotoThumbnails, type UploadedPhoto } from "../components/PhotoCapture";
 
 interface Account {
   id: string;
@@ -14,6 +15,7 @@ interface InvoicePayment {
   amount: string;
   paidAt: string;
   reference: string | null;
+  receiptUrl: string | null;
 }
 
 interface PoLineRef {
@@ -197,6 +199,7 @@ export function SupplierInvoiceDetailPage() {
                 <th>Date</th>
                 <th>Amount</th>
                 <th>Reference</th>
+                <th>Evidence</th>
               </tr>
             </thead>
             <tbody>
@@ -205,6 +208,15 @@ export function SupplierInvoiceDetailPage() {
                   <td>{new Date(p.paidAt).toLocaleDateString()}</td>
                   <td>{Number(p.amount).toLocaleString()}</td>
                   <td>{p.reference ?? "—"}</td>
+                  <td>
+                    {p.receiptUrl ? (
+                      <a href={p.receiptUrl} target="_blank" rel="noreferrer">
+                        View
+                      </a>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -265,6 +277,7 @@ function PayInvoiceForm({
   const [paidAt, setPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
   const [paymentMethodAccountId, setPaymentMethodAccountId] = useState("");
   const [reference, setReference] = useState("");
+  const [receipt, setReceipt] = useState<UploadedPhoto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -278,6 +291,7 @@ function PayInvoiceForm({
         paidAt: new Date(paidAt).toISOString(),
         paymentMethodAccountId,
         reference: reference || undefined,
+        receiptMediaAssetId: receipt?.id,
       });
       onPaid();
     } catch (err) {
@@ -314,6 +328,11 @@ function PayInvoiceForm({
         <div className="field">
           <label>Reference (optional)</label>
           <input value={reference} onChange={(e) => setReference(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>Payment transfer screenshot (optional)</label>
+          <PhotoCapture kind="attachment" label={receipt ? "Replace screenshot" : "Attach screenshot"} onUploaded={setReceipt} />
+          <PhotoThumbnails photos={receipt ? [receipt] : []} onRemove={() => setReceipt(null)} />
         </div>
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>

@@ -26,6 +26,19 @@ import {
   getUninvoicedGrnLines,
 } from "./supplierInvoiceService.js";
 import { deleteGRN, deletePurchaseOrder, deleteSupplierInvoice } from "../admin/deletionService.js";
+import { mediaUrl } from "../media/storage.js";
+
+/** receiptMediaAssetId is a plain reference (no Prisma relation), so attaching a viewable URL needs its own batch lookup rather than an `include`. */
+async function attachPaymentReceiptUrls<T extends { payments: { receiptMediaAssetId: string | null }[] }>(invoices: T[]): Promise<T[]> {
+  const ids = [...new Set(invoices.flatMap((i) => i.payments.map((p) => p.receiptMediaAssetId)).filter((id): id is string => !!id))];
+  if (ids.length === 0) return invoices;
+  const assets = await prisma.mediaAsset.findMany({ where: { id: { in: ids } } });
+  const urlById = new Map(assets.map((a) => [a.id, mediaUrl(a.storageKey)]));
+  return invoices.map((i) => ({
+    ...i,
+    payments: i.payments.map((p) => ({ ...p, receiptUrl: p.receiptMediaAssetId ? (urlById.get(p.receiptMediaAssetId) ?? null) : null })),
+  }));
+}
 import { prisma } from "../../lib/prisma.js";
 
 const createPOSchema = z.object({
@@ -148,6 +161,7 @@ const payInvoiceSchema = z.object({
   paidAt: z.coerce.date(),
   paymentMethodAccountId: z.string().min(1),
   reference: z.string().optional(),
+  receiptMediaAssetId: z.string().optional(),
 });
 
 export async function purchasingRoutes(app: FastifyInstance) {
@@ -421,12 +435,14 @@ export async function purchasingRoutes(app: FastifyInstance) {
   app.get(
     "/purchasing/invoices",
     { preHandler: requirePermission("finance.payment") },
-    async () =>
-      prisma.supplierInvoice.findMany({
+    async () => {
+      const invoices = await prisma.supplierInvoice.findMany({
         include: { supplier: true, po: true, lines: true, payments: true },
         orderBy: { invoiceDate: "desc" },
         take: 200,
-      }),
+      });
+      return attachPaymentReceiptUrls(invoices);
+    },
   );
 
   app.get(
@@ -444,7 +460,8 @@ export async function purchasingRoutes(app: FastifyInstance) {
         },
       });
       if (!invoice) return reply.code(404).send({ error: "not_found" });
-      return invoice;
+      const [withUrls] = await attachPaymentReceiptUrls([invoice]);
+      return withUrls;
     },
   );
 

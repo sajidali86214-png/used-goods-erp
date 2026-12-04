@@ -154,6 +154,7 @@ export async function recordSupplierInvoicePayment(params: {
   paidAt: Date;
   paymentMethodAccountId: string;
   reference?: string;
+  receiptMediaAssetId?: string;
 }) {
   const invoice = await prisma.supplierInvoice.findUniqueOrThrow({ where: { id: params.invoiceId } });
   if (invoice.approvalStatus !== "approved") {
@@ -178,6 +179,7 @@ export async function recordSupplierInvoicePayment(params: {
       paidAt: params.paidAt,
       paymentMethodAccountId: params.paymentMethodAccountId,
       reference: params.reference,
+      receiptMediaAssetId: params.receiptMediaAssetId,
     },
   });
 }

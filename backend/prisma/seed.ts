@@ -72,6 +72,24 @@ async function main() {
     if (!existingCategory) await prisma.category.create({ data: { name } });
   }
 
+  // Starter expense categories covering the usual running costs of a small
+  // retail/resale business — the owner can add more via Finance > Expenses.
+  for (const label of [
+    "Rent",
+    "Utilities (Electricity/Water/Gas)",
+    "Salaries & Wages",
+    "Transport & Fuel",
+    "Packaging & Shipping Supplies",
+    "Marketing & Advertising",
+    "Bank Charges & Fees",
+    "Office Supplies",
+    "Repairs & Maintenance",
+    "Communication (Internet/Phone)",
+    "Miscellaneous",
+  ]) {
+    await prisma.expenseCategory.upsert({ where: { label }, update: {}, create: { label } });
+  }
+
   const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
 
   // Standard control (non-cash) ledger accounts, all PKR-denominated per

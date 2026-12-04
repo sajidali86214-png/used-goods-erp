@@ -16,7 +16,7 @@ async function pkrAccount(label: string) {
 describe("period lock: no posting into a locked period until it's reopened", () => {
   it("blocks a posting dated inside a locked period, then allows it once reopened", async () => {
     const bank = await pkrAccount(`Bank-${randomUUID()}`);
-    const category = await prisma.expenseCategory.create({ data: { label: "Supplies" } });
+    const category = await prisma.expenseCategory.upsert({ where: { label: "Supplies" }, update: {}, create: { label: "Supplies" } });
     const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
     const user = await prisma.user.create({
       data: { name: "Period Lock Test User", email: `period-${randomUUID()}@example.com`, passwordHash: "x" },

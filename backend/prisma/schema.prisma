@@ -420,7 +420,7 @@ model PaymentMethodAccount {
 // GLOBAL — pure vocabulary; the rows that use it (Expense) are branch-scoped.
 model ExpenseCategory {
   id         String    @id @default(uuid())
-  label      String
+  label      String    @unique
   archivedAt DateTime?
 }
 
@@ -589,6 +589,7 @@ model SupplierPayment {
   paidAt                 DateTime
   paymentMethodAccountId String
   reference              String?
+  receiptMediaAssetId    String? // proof-of-transfer screenshot, MediaAsset.id (plain reference, same convention as Expense.receiptMediaAssetId)
 
   branch   Branch           @relation(fields: [branchId], references: [id])
   supplier Supplier         @relation(fields: [supplierId], references: [id])

@@ -31,7 +31,7 @@ async function pkrAccount(label: string, nature = "asset") {
 describe("finance ledger: every posting is balanced and account balances reflect it", () => {
   it("posts an expense as a balanced entry and updates both account balances", async () => {
     const bank = await pkrAccount(`Bank-${randomUUID()}`);
-    const category = await prisma.expenseCategory.create({ data: { label: "Rent" } });
+    const category = await prisma.expenseCategory.upsert({ where: { label: "Rent" }, update: {}, create: { label: "Rent" } });
     const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
     const actor = await prisma.user.create({ data: { name: "Actor", email: `actor-${randomUUID()}@example.com`, passwordHash: "x" } });
 
@@ -171,7 +171,7 @@ describe("finance ledger: every posting is balanced and account balances reflect
   it("rejects posting a non-PKR amount rather than guessing an FX treatment", async () => {
     const gbp = await prisma.currency.upsert({ where: { code: "GBP" }, update: {}, create: { code: "GBP", symbol: "Â£" } });
     const bank = await prisma.account.create({ data: { label: `GBP-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
-    const category = await prisma.expenseCategory.create({ data: { label: "Foreign expense" } });
+    const category = await prisma.expenseCategory.upsert({ where: { label: "Foreign expense" }, update: {}, create: { label: "Foreign expense" } });
 
     const expense = await prisma.expense.create({
       data: { date: new Date(), payeeType: "other", categoryId: category.id, currencyId: gbp.id, amount: 100, paymentStatus: "paid", accountId: bank.id },

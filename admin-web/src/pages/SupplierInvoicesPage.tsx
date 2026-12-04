@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
+import { PhotoCapture, PhotoThumbnails, type UploadedPhoto } from "../components/PhotoCapture";
 
 interface Supplier {
   id: string;
@@ -24,6 +25,7 @@ interface InvoicePayment {
   amount: string;
   paidAt: string;
   reference: string | null;
+  receiptUrl: string | null;
 }
 interface SupplierInvoice {
   id: string;
@@ -202,6 +204,7 @@ function PayInvoicePopup({
   const [paidAt, setPaidAt] = useState(() => new Date().toISOString().slice(0, 10));
   const [paymentMethodAccountId, setPaymentMethodAccountId] = useState("");
   const [reference, setReference] = useState("");
+  const [receipt, setReceipt] = useState<UploadedPhoto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -215,6 +218,7 @@ function PayInvoicePopup({
         paidAt: new Date(paidAt).toISOString(),
         paymentMethodAccountId,
         reference: reference || undefined,
+        receiptMediaAssetId: receipt?.id,
       });
       onPaid();
     } catch (err) {
@@ -252,6 +256,11 @@ function PayInvoicePopup({
           <label>Reference (optional)</label>
           <input value={reference} onChange={(e) => setReference(e.target.value)} />
         </div>
+      </div>
+      <div className="field">
+        <label>Payment transfer screenshot (optional)</label>
+        <PhotoCapture kind="attachment" label={receipt ? "Replace screenshot" : "Attach screenshot"} onUploaded={setReceipt} />
+        <PhotoThumbnails photos={receipt ? [receipt] : []} onRemove={() => setReceipt(null)} />
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button type="submit" disabled={submitting || !paymentMethodAccountId || Number(amount) <= 0}>
