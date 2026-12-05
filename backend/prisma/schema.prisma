@@ -1303,6 +1303,7 @@ model Expense {
   amount              Decimal  @db.Decimal(18, 4)
   paymentStatus       String   @default("unpaid")
   accountId           String
+  description         String? // free-text detail — what/who this was actually for, e.g. "Kashaf's salary", "shipping for SO-0042"
   receiptMediaAssetId String?
   relatedOrderId      String?
   relatedLotId        String?

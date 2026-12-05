@@ -232,16 +232,18 @@ interface ExpenseDraft {
   currencyId: string;
   amount: string;
   paymentStatus: "paid" | "unpaid";
+  description: string;
 }
 function emptyExpenseDraft(): ExpenseDraft {
-  return { categoryId: "", accountId: "", currencyId: "", amount: "", paymentStatus: "paid" };
+  return { categoryId: "", accountId: "", currencyId: "", amount: "", paymentStatus: "paid", description: "" };
 }
 
 function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies: Currency[] }) {
   const { has } = useAuth();
   const categories = useFetch<ExpenseCategory[]>("/settings/expense-categories");
   const [draft, setDraft, clearDraft, draftSavedAt] = useDraft<ExpenseDraft>("new-expense", emptyExpenseDraft());
-  const { categoryId, accountId, currencyId, amount, paymentStatus } = draft;
+  const { categoryId, accountId, currencyId, amount, paymentStatus, description } = draft;
+  const setDescription = (v: string) => setDraft((d) => ({ ...d, description: v }));
   const setCategoryId = (v: string) => setDraft((d) => ({ ...d, categoryId: v }));
   const setAccountId = (v: string) => setDraft((d) => ({ ...d, accountId: v }));
   const setCurrencyId = (v: string) => setDraft((d) => ({ ...d, currencyId: v }));
@@ -284,6 +286,7 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
         amount: Number(amount),
         paymentStatus,
         accountId,
+        description: description || undefined,
         receiptMediaAssetId: receipt?.id,
       });
       setSuccess(
@@ -378,6 +381,14 @@ function ExpenseForm({ accounts, currencies }: { accounts: Account[]; currencies
         </div>
       </div>
       <div className="field">
+        <label>Detail — what/who this was for</label>
+        <input
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="e.g. Kashaf's salary, shipping for SO-0042, generator fuel"
+        />
+      </div>
+      <div className="field">
         <label>Receipt / invoice (optional)</label>
         <PhotoCapture kind="attachment" label={receipt ? "Replace photo" : "Attach receipt photo"} onUploaded={setReceipt} />
         <PhotoThumbnails photos={receipt ? [receipt] : []} onRemove={() => setReceipt(null)} />
@@ -393,6 +404,7 @@ interface UnpaidExpense {
   amount: string;
   currencyId: string;
   categoryId: string;
+  description: string | null;
 }
 
 function UnpaidExpensesPanel({ accounts }: { accounts: Account[] }) {
@@ -429,6 +441,7 @@ function UnpaidExpensesPanel({ accounts }: { accounts: Account[] }) {
           <tr>
             <th>Date</th>
             <th>Category</th>
+            <th>Detail</th>
             <th>Amount</th>
             <th>Settle from</th>
             <th></th>
@@ -439,6 +452,7 @@ function UnpaidExpensesPanel({ accounts }: { accounts: Account[] }) {
             <tr key={e.id}>
               <td>{new Date(e.date).toLocaleDateString()}</td>
               <td>{categoryLabel(e.categoryId)}</td>
+              <td>{e.description ?? "—"}</td>
               <td>{Number(e.amount).toLocaleString()}</td>
               <td>
                 <select
@@ -473,6 +487,7 @@ interface ExpenseDetail {
   currencyId: string;
   categoryId: string;
   paymentStatus: string;
+  description: string | null;
   account: { label: string };
   receiptUrl: string | null;
 }
@@ -493,6 +508,7 @@ function ExpenseDetailTab() {
             <tr>
               <th>Date</th>
               <th>Category</th>
+              <th>Detail</th>
               <th>Amount</th>
               <th>Status</th>
               <th>Account</th>
@@ -504,6 +520,7 @@ function ExpenseDetailTab() {
               <tr key={e.id}>
                 <td>{new Date(e.date).toLocaleDateString()}</td>
                 <td>{categoryLabel(e.categoryId)}</td>
+                <td>{e.description ?? "—"}</td>
                 <td>{Number(e.amount).toLocaleString()}</td>
                 <td><span className="badge">{e.paymentStatus}</span></td>
                 <td>{e.account.label}</td>

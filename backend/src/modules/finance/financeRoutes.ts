@@ -85,6 +85,7 @@ const createExpenseSchema = z.object({
   accountId: z.string().uuid(),
   relatedOrderId: z.string().uuid().optional(),
   relatedLotId: z.string().uuid().optional(),
+  description: z.string().optional(),
   receiptMediaAssetId: z.string().optional(),
 });
 
