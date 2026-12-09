@@ -107,6 +107,7 @@ async function main() {
     { code: "OWNERS_EQUITY", label: "Owner's Equity", nature: "equity" },
     { code: "BANK_CHARGES", label: "Bank Charges", nature: "expense" },
     { code: "OPERATING_EXPENSES", label: "Operating Expenses", nature: "expense" },
+    { code: "MARKETPLACE_FEES", label: "Marketplace/Channel Fees", nature: "expense" },
   ];
   for (const account of controlAccounts) {
     const existingAccount = await prisma.account.findFirst({ where: { code: account.code } });

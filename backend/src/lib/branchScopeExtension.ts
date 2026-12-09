@@ -52,6 +52,7 @@ export const BRANCH_SCOPED_MODELS = new Set([
   "Shipment",
   "ShipmentLine",
   "ReturnRequest",
+  "ReturnRequestLine",
   "ReturnLine",
   "Refund",
   "PaymentReceipt",

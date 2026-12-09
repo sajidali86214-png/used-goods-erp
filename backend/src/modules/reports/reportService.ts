@@ -562,7 +562,7 @@ export async function getCustomerBalances() {
 
   for (const customer of customers) {
     const orders = await prisma.salesOrder.findMany({
-      where: { customerId: customer.id },
+      where: { customerId: customer.id, fulfilmentStatus: { not: "cancelled" } },
       include: { lines: true },
     });
     if (orders.length === 0) continue;
@@ -626,7 +626,7 @@ export async function getCustomerBalances() {
  */
 export async function getCustomerStatement(customerId: string) {
   const customer = await prisma.customer.findUniqueOrThrow({ where: { id: customerId } });
-  const orders = await prisma.salesOrder.findMany({ where: { customerId }, include: { lines: true } });
+  const orders = await prisma.salesOrder.findMany({ where: { customerId, fulfilmentStatus: { not: "cancelled" } }, include: { lines: true } });
   const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
 
   const allocations = await prisma.paymentAllocation.findMany({
@@ -831,7 +831,10 @@ async function averageUnitCostByProduct(): Promise<Map<string, Decimal>> {
 export async function getSalesMarginSummary(params: { from?: Date; to?: Date }) {
   const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
   const orders = await prisma.salesOrder.findMany({
-    where: { status: { not: "cancelled" }, createdAt: { gte: params.from, lte: params.to } },
+    // `status` itself is never actually written past draft/confirmed by any
+    // current code path — the real "this order is cancelled" signal is
+    // fulfilmentStatus, set by the quick-cancel popup and by cancelOrder().
+    where: { fulfilmentStatus: { not: "cancelled" }, createdAt: { gte: params.from, lte: params.to } },
     include: { lines: true },
   });
   const avgCostByProduct = await averageUnitCostByProduct();

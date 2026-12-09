@@ -87,6 +87,7 @@ model Branch {
   shipments             Shipment[]
   shipmentLines         ShipmentLine[]
   returnRequests        ReturnRequest[]
+  returnRequestLines    ReturnRequestLine[]
   returnLines           ReturnLine[]
   refunds               Refund[]
   paymentReceipts       PaymentReceipt[]
@@ -999,6 +1000,7 @@ model SalesOrderLine {
   pickAllocations  PickAllocation[]
   shipmentLines    ShipmentLine[]
   returnLines      ReturnLine[]
+  returnRequestLines ReturnRequestLine[]
   cancellations    Cancellation[]
 
   @@index([branchId, bundleGroupId])
@@ -1111,10 +1113,34 @@ model ReturnRequest {
   requestedByUserId String
   createdAt         DateTime @default(now())
 
-  branch  Branch       @relation(fields: [branchId], references: [id])
-  order   SalesOrder   @relation(fields: [orderId], references: [id])
+  branch  Branch             @relation(fields: [branchId], references: [id])
+  order   SalesOrder         @relation(fields: [orderId], references: [id])
   lines   ReturnLine[]
+  requestLines ReturnRequestLine[]
   refunds Refund[]
+
+  @@index([branchId])
+}
+
+// The customer's stated return claim — "they say they're returning 5 of
+// this line" — created before anything is physically received. Separate
+// from ReturnLine (the receipt record) so "requested vs. received vs.
+// still pending" can be tracked; a ReturnLine fulfils one of these over one
+// or more partial receipts via its optional returnRequestLineId.
+model ReturnRequestLine {
+  id              String   @id @default(uuid())
+  branchId        String @default("00000000-0000-0000-0000-000000000001")
+  returnRequestId String
+  orderLineId     String
+  requestedQuantity Decimal @db.Decimal(18, 4)
+  reason          String
+  notes           String?
+  createdAt       DateTime @default(now())
+
+  branch        Branch         @relation(fields: [branchId], references: [id])
+  returnRequest ReturnRequest  @relation(fields: [returnRequestId], references: [id])
+  orderLine     SalesOrderLine @relation(fields: [orderLineId], references: [id])
+  receipts      ReturnLine[]
 
   @@index([branchId])
 }
@@ -1123,6 +1149,7 @@ model ReturnLine {
   id                     String   @id @default(uuid())
   branchId               String @default("00000000-0000-0000-0000-000000000001")
   returnRequestId        String
+  returnRequestLineId    String? // which customer claim (ReturnRequestLine) this physical receipt fulfils — optional since a receipt can also be recorded with no prior claim
   orderLineId            String
   sourcePickAllocationId String?
   costLayerId            String // the original cost layer these pieces were dispatched from — set explicitly at receipt, never re-derived
@@ -1134,13 +1161,14 @@ model ReturnLine {
   assumptionNotes        String?
   createdAt              DateTime @default(now())
 
-  branch               Branch          @relation(fields: [branchId], references: [id])
-  returnRequest        ReturnRequest   @relation(fields: [returnRequestId], references: [id])
-  orderLine            SalesOrderLine  @relation(fields: [orderLineId], references: [id])
-  sourcePickAllocation PickAllocation? @relation(fields: [sourcePickAllocationId], references: [id])
-  costLayer            CostLayer       @relation(fields: [costLayerId], references: [id])
-  originGrade          Grade           @relation("ReturnLineOriginGrade", fields: [originGradeId], references: [id])
-  inspectedGrade       Grade?          @relation("ReturnLineInspectedGrade", fields: [inspectedGradeId], references: [id])
+  branch               Branch             @relation(fields: [branchId], references: [id])
+  returnRequest        ReturnRequest      @relation(fields: [returnRequestId], references: [id])
+  returnRequestLine    ReturnRequestLine? @relation(fields: [returnRequestLineId], references: [id])
+  orderLine            SalesOrderLine     @relation(fields: [orderLineId], references: [id])
+  sourcePickAllocation PickAllocation?    @relation(fields: [sourcePickAllocationId], references: [id])
+  costLayer            CostLayer          @relation(fields: [costLayerId], references: [id])
+  originGrade          Grade              @relation("ReturnLineOriginGrade", fields: [originGradeId], references: [id])
+  inspectedGrade       Grade?             @relation("ReturnLineInspectedGrade", fields: [inspectedGradeId], references: [id])
 
   @@index([branchId])
 }

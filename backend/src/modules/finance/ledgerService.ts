@@ -370,6 +370,34 @@ export async function postRefund(refundId: string, actorUserId: string) {
 }
 
 /**
+ * A marketplace/channel cancellation fee (e.g. Fleek) charged against us:
+ * Dr Marketplace/Channel Fees (expense) / Cr whichever account actually pays
+ * it. Deliberately never touches COGS/Inventory/Sales Revenue — it's a
+ * cost of the channel relationship, not a product cost or a sale.
+ */
+export async function postCancellationFee(cancellationId: string, payingAccountId: string, actorUserId: string) {
+  return runSerializable(async (tx) => {
+    const cancellation = await tx.cancellation.findUniqueOrThrow({ where: { id: cancellationId } });
+    if (!cancellation.feeChargedAmount || !cancellation.feeChargedAmount.greaterThan(0)) {
+      throw new Error("This cancellation has no fee to post");
+    }
+    const pkr = await pkrCurrency(tx);
+
+    const marketplaceFees = await controlAccount(tx, "MARKETPLACE_FEES");
+
+    return postBalancedWithin(tx, {
+      relatedDocumentType: "Cancellation",
+      relatedDocumentId: cancellation.id,
+      actorUserId,
+      entries: [
+        { accountId: marketplaceFees.id, direction: "debit", amount: cancellation.feeChargedAmount, currencyId: pkr.id },
+        { accountId: payingAccountId, direction: "credit", amount: cancellation.feeChargedAmount, currencyId: pkr.id },
+      ],
+    });
+  });
+}
+
+/**
  * Resolves a sales order's own-currency amount into PKR for ledger posting.
  * A PKR order needs no rate (1:1). A non-PKR order MUST have a rate locked
  * on it (SalesOrder.exchangeRateSnapshotId, set at order creation or via

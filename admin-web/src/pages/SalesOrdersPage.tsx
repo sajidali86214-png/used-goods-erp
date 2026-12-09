@@ -812,6 +812,9 @@ export function SalesOrdersPage() {
                             setPendingAction(null);
                             setStatusError(null);
                           }}
+                          onOrderCancelled={() => {
+                            orders.reload();
+                          }}
                           onSave={async (payload) => {
                             setStatusSaving(true);
                             setStatusError(null);
@@ -851,6 +854,7 @@ function StatusActionPopup({
   saving,
   onCancel,
   onSave,
+  onOrderCancelled,
 }: {
   order: SalesOrder;
   action: PendingAction;
@@ -859,11 +863,18 @@ function StatusActionPopup({
   saving: boolean;
   onCancel: () => void;
   onSave: (payload: Record<string, unknown>) => void;
+  onOrderCancelled: () => void;
 }) {
   const [returnedQuantity, setReturnedQuantity] = useState(order.returnedQuantity ?? "");
   const [refundAmount, setRefundAmount] = useState(order.refundAmount ?? "");
-  const [cancellationAmount, setCancellationAmount] = useState(order.cancellationAmount ?? "");
+  const [cancelReason, setCancelReason] = useState("");
+  const [feeChargedAmount, setFeeChargedAmount] = useState("");
+  const [feeBeneficiary, setFeeBeneficiary] = useState("Fleek");
   const [refundAccountId, setRefundAccountId] = useState("");
+  const [feeAccountId, setFeeAccountId] = useState("");
+  const [cancelSubmitting, setCancelSubmitting] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancelResultNotice, setCancelResultNotice] = useState<string | null>(null);
 
   if (action.kind === "return") {
     const refundAmountNum = Number(refundAmount) || 0;
@@ -920,17 +931,86 @@ function StatusActionPopup({
     );
   }
 
-  const cancellationAmountNum = Number(cancellationAmount) || 0;
+  const feeAmountNum = Number(feeChargedAmount) || 0;
+  const refundAmountNum = Number(refundAmount) || 0;
+
+  async function handleCancelOrder() {
+    setCancelError(null);
+    setCancelSubmitting(true);
+    try {
+      const result = await api.post<{
+        orderFullyCancelled: boolean;
+        lines: { alreadyDispatchedQuantity: string; undispatchedQuantityCancelled: string }[];
+      }>(`/sales/orders/${order.id}/cancel`, {
+        reason: cancelReason,
+        feeChargedAmount: feeAmountNum > 0 ? feeAmountNum : undefined,
+        feeBeneficiary: feeAmountNum > 0 ? feeBeneficiary : undefined,
+        payingAccountId: feeAmountNum > 0 ? feeAccountId : undefined,
+      });
+
+      if (refundAmountNum > 0 && refundAccountId) {
+        // A separate, optional step: money actually going back to the
+        // customer — independent of the marketplace fee above (money going
+        // out to the channel). Reuses the same refund-posting path the
+        // order-status PATCH already has, without also re-labelling
+        // fulfilmentStatus (cancelOrder above already set it correctly).
+        await api.patch(`/sales/orders/${order.id}/status`, { refundAmount: refundAmountNum, refundAccountId });
+      }
+
+      const alreadyShipped = result.lines.some((l) => Number(l.alreadyDispatchedQuantity) > 0);
+      setCancelResultNotice(
+        result.orderFullyCancelled
+          ? "Order cancelled — all reserved/picked stock released."
+          : `Partially cancelled — some pieces had already shipped${alreadyShipped ? " (use Returns for those)" : ""}.`,
+      );
+      onOrderCancelled();
+    } catch (err) {
+      setCancelError(err instanceof ApiError ? err.message : "Could not cancel this order");
+    } finally {
+      setCancelSubmitting(false);
+    }
+  }
+
   return (
     <div style={{ padding: 12 }}>
       <strong>Cancel order — {order.orderNumber}</strong>
-      {error && <div className="error-banner">{error}</div>}
+      {cancelError && <div className="error-banner">{cancelError}</div>}
+      {cancelResultNotice && <div className="success-banner">{cancelResultNotice}</div>}
+      <div className="field" style={{ maxWidth: 400, marginTop: 6 }}>
+        <label>Reason</label>
+        <input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} required />
+      </div>
       <div className="form-row" style={{ marginTop: 6 }}>
         <div className="field" style={{ maxWidth: 200 }}>
-          <label>Cancellation amount (refunded, if any)</label>
-          <input type="number" min={0} step="0.01" value={cancellationAmount} onChange={(e) => setCancellationAmount(e.target.value)} />
+          <label>Marketplace/channel fee charged to us (optional)</label>
+          <input type="number" min={0} step="0.01" value={feeChargedAmount} onChange={(e) => setFeeChargedAmount(e.target.value)} />
         </div>
-        {cancellationAmountNum > 0 && (
+        {feeAmountNum > 0 && (
+          <>
+            <div className="field" style={{ maxWidth: 160 }}>
+              <label>Fee beneficiary</label>
+              <input value={feeBeneficiary} onChange={(e) => setFeeBeneficiary(e.target.value)} />
+            </div>
+            <div className="field" style={{ maxWidth: 220 }}>
+              <label>Fee paid from account</label>
+              <select value={feeAccountId} onChange={(e) => setFeeAccountId(e.target.value)} required>
+                <option value="">Select...</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label} ({a.kind})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
+      </div>
+      <div className="form-row">
+        <div className="field" style={{ maxWidth: 200 }}>
+          <label>Refund to customer (optional)</label>
+          <input type="number" min={0} step="0.01" value={refundAmount} onChange={(e) => setRefundAmount(e.target.value)} />
+        </div>
+        {refundAmountNum > 0 && (
           <div className="field" style={{ maxWidth: 220 }}>
             <label>Refund from account</label>
             <select value={refundAccountId} onChange={(e) => setRefundAccountId(e.target.value)} required>
@@ -946,19 +1026,18 @@ function StatusActionPopup({
       </div>
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         <button
-          disabled={saving || (cancellationAmountNum > 0 && !refundAccountId)}
-          onClick={() =>
-            onSave({
-              fulfilmentStatus: "cancelled",
-              cancellationAmount: cancellationAmountNum,
-              refundAccountId: cancellationAmountNum > 0 ? refundAccountId : undefined,
-            })
+          disabled={
+            cancelSubmitting ||
+            !cancelReason.trim() ||
+            (feeAmountNum > 0 && !feeAccountId) ||
+            (refundAmountNum > 0 && !refundAccountId)
           }
+          onClick={handleCancelOrder}
         >
-          {saving ? "Saving..." : "Save"}
+          {cancelSubmitting ? "Cancelling..." : "Cancel order"}
         </button>
         <button type="button" className="secondary" onClick={onCancel}>
-          Cancel
+          Close
         </button>
       </div>
     </div>

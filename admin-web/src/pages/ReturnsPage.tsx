@@ -11,11 +11,19 @@ interface ReturnLine {
   disposition: string | null;
   originUncertain: boolean;
 }
+interface ReturnRequestLine {
+  id: string;
+  orderLineId: string;
+  requestedQuantity: string;
+  reason: string;
+  notes: string | null;
+}
 interface ReturnRequest {
   id: string;
   status: string;
   order: { id: string; orderNumber: string; customer: { name: string } };
   lines: ReturnLine[];
+  requestLines: ReturnRequestLine[];
 }
 interface SalesOrderSummary {
   id: string;
@@ -147,9 +155,16 @@ export function ReturnsPage() {
 
       {selectedReturn && (
         <>
+          <ClaimsPanel
+            returnRequestId={selectedReturn.id}
+            orderLines={orderDetail.data?.lines ?? []}
+            claims={selectedReturn.requestLines}
+            onChanged={returns.reload}
+          />
           <ReceiveAndInspect
             returnRequestId={selectedReturn.id}
             orderLines={orderDetail.data?.lines ?? []}
+            claims={selectedReturn.requestLines}
             grades={grades.data ?? []}
             existingLines={selectedReturn.lines}
             onChanged={() => {
@@ -171,19 +186,130 @@ export function ReturnsPage() {
   );
 }
 
+function ClaimsPanel({
+  returnRequestId,
+  orderLines,
+  claims,
+  onChanged,
+}: {
+  returnRequestId: string;
+  orderLines: OrderDetailLine[];
+  claims: ReturnRequestLine[];
+  onChanged: () => void;
+}) {
+  const [orderLineId, setOrderLineId] = useState("");
+  const [requestedQuantity, setRequestedQuantity] = useState("");
+  const [reason, setReason] = useState("");
+  const [notes, setNotes] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleCreate(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      await api.post("/sales/returns/lines/request", {
+        returnRequestId,
+        orderLineId,
+        requestedQuantity: Number(requestedQuantity),
+        reason,
+        notes: notes || undefined,
+      });
+      setRequestedQuantity("");
+      setReason("");
+      setNotes("");
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not record the claim");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="panel">
+      <h3 style={{ marginTop: 0 }}>What the customer says they're returning</h3>
+      {error && <div className="error-banner">{error}</div>}
+      {claims.length > 0 && (
+        <table style={{ marginBottom: 12 }}>
+          <thead>
+            <tr>
+              <th>SKU</th>
+              <th>Requested</th>
+              <th>Received</th>
+              <th>Pending</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {claims.map((c) => (
+              <ClaimProgressRow key={c.id} claim={c} skuCode={orderLines.find((l) => l.id === c.orderLineId)?.product.skuCode ?? "—"} />
+            ))}
+          </tbody>
+        </table>
+      )}
+      <form onSubmit={handleCreate} className="form-row" style={{ alignItems: "flex-end" }}>
+        <div className="field">
+          <label>Order line</label>
+          <select value={orderLineId} onChange={(e) => setOrderLineId(e.target.value)} required>
+            <option value="">Select...</option>
+            {orderLines.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.product.skuCode}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field" style={{ maxWidth: 120 }}>
+          <label>Qty claimed</label>
+          <input type="number" min={1} value={requestedQuantity} onChange={(e) => setRequestedQuantity(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Reason</label>
+          <input value={reason} onChange={(e) => setReason(e.target.value)} required />
+        </div>
+        <div className="field">
+          <label>Notes (optional)</label>
+          <input value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+        <button type="submit" disabled={submitting} style={{ height: 36 }}>
+          {submitting ? "Saving..." : "Record claim"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function ClaimProgressRow({ claim, skuCode }: { claim: ReturnRequestLine; skuCode: string }) {
+  const progress = useFetch<{ receivedQuantity: string; pendingQuantity: string }>(`/sales/returns/request-lines/${claim.id}/progress`);
+  return (
+    <tr>
+      <td>{skuCode}</td>
+      <td>{claim.requestedQuantity}</td>
+      <td>{progress.data ? progress.data.receivedQuantity : "…"}</td>
+      <td>{progress.data ? progress.data.pendingQuantity : "…"}</td>
+      <td>{claim.reason}</td>
+    </tr>
+  );
+}
+
 function ReceiveAndInspect({
   returnRequestId,
   orderLines,
+  claims,
   grades,
   existingLines,
   onChanged,
 }: {
   returnRequestId: string;
   orderLines: OrderDetailLine[];
+  claims: ReturnRequestLine[];
   grades: Grade[];
   existingLines: ReturnLine[];
   onChanged: () => void;
 }) {
+  const [claimId, setClaimId] = useState("");
   const [orderLineId, setOrderLineId] = useState("");
   const [pickId, setPickId] = useState("");
   const [quantity, setQuantity] = useState("");
@@ -195,6 +321,15 @@ function ReceiveAndInspect({
   const selectedOrderLine = orderLines.find((l) => l.id === orderLineId);
   const selectedPick = selectedOrderLine?.pickAllocations.find((p) => p.id === pickId);
 
+  function handleClaimSelect(newClaimId: string) {
+    setClaimId(newClaimId);
+    const claim = claims.find((c) => c.id === newClaimId);
+    if (claim) {
+      setOrderLineId(claim.orderLineId);
+      setPickId("");
+    }
+  }
+
   async function handleReceive(e: FormEvent) {
     e.preventDefault();
     setError(null);
@@ -202,6 +337,7 @@ function ReceiveAndInspect({
     try {
       await api.post("/sales/returns/lines", {
         returnRequestId,
+        returnRequestLineId: claimId || undefined,
         orderLineId,
         costLayerId: selectedPick?.costLayerId,
         sourcePickAllocationId: originUncertain ? undefined : pickId,
@@ -236,10 +372,28 @@ function ReceiveAndInspect({
       {error && <div className="error-banner">{error}</div>}
       {success && <div className="success-banner">{success}</div>}
       <form onSubmit={handleReceive}>
+        {claims.length > 0 && (
+          <div className="field">
+            <label>Against claim (optional)</label>
+            <select value={claimId} onChange={(e) => handleClaimSelect(e.target.value)}>
+              <option value="">No specific claim</option>
+              {claims.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {orderLines.find((l) => l.id === c.orderLineId)?.product.skuCode ?? "—"} — requested {c.requestedQuantity}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div className="form-row">
           <div className="field">
             <label>Order line</label>
-            <select value={orderLineId} onChange={(e) => { setOrderLineId(e.target.value); setPickId(""); }} required>
+            <select
+              value={orderLineId}
+              onChange={(e) => { setOrderLineId(e.target.value); setPickId(""); }}
+              disabled={!!claimId}
+              required
+            >
               <option value="">Select...</option>
               {orderLines.map((l) => (
                 <option key={l.id} value={l.id}>

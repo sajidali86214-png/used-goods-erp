@@ -321,6 +321,7 @@ export async function financeRoutes(app: FastifyInstance) {
           amount: z.number().positive(),
           currencyId: z.string().uuid(),
           reason: z.string().min(1),
+          idempotencyKey: z.string().min(1),
         })
         .parse(request.body);
       try {

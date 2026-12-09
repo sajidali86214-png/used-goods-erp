@@ -302,11 +302,16 @@ export async function postManualAdjustment(params: {
   currencyId: string;
   reason: string;
   actorUserId: string;
+  // Caller-supplied (e.g. generated once when the form opens, reused across
+  // retries of the same submission) — NOT derived from Date.now(), which
+  // made every retry of an identical submission get a different id and slip
+  // straight past postBalancedWithin's duplicate-posting guard.
+  idempotencyKey: string;
 }) {
   const amount = new Decimal(params.amount);
   const counterDirection = params.direction === "debit" ? "credit" : "debit";
   return runSerializable(async (tx) => {
-    const adjustmentId = `manual-${params.accountId}-${Date.now()}`;
+    const adjustmentId = `manual-${params.idempotencyKey}`;
     const result = await postBalancedWithin(tx, {
       relatedDocumentType: "ManualAdjustment",
       relatedDocumentId: adjustmentId,

@@ -265,6 +265,7 @@ describe("postManualAdjustment", () => {
       currencyId: currency.id,
       reason: "Correcting an opening balance typo",
       actorUserId: user.id,
+      idempotencyKey: randomUUID(),
     });
 
     expect((await getAccountBalance(a.id)).toNumber()).toBe(500);

@@ -17,12 +17,18 @@ import { reserveStock, releaseReservation, suggestAllocation } from "./reservati
 import { pickFromReservation } from "./pickingService.js";
 import { computeLineProfitability } from "./profitabilityService.js";
 import { dispatchPickAllocation } from "./dispatchService.js";
-import { cancelReservedOrPickedQuantity } from "./cancellationService.js";
-import { createReturnRequest, receiveReturnLine, inspectReturnLine } from "./returnService.js";
+import { cancelReservedOrPickedQuantity, cancelOrder } from "./cancellationService.js";
+import {
+  createReturnRequest,
+  createReturnRequestLine,
+  getReturnRequestLineProgress,
+  receiveReturnLine,
+  inspectReturnLine,
+} from "./returnService.js";
 import { createRefund, markRefundPaid } from "./refundService.js";
 import { recordSalesOrderPayment, recordSalesOrderRefund } from "../finance/paymentService.js";
-import { autoFulfilAndDispatchOrder } from "./fulfilmentAutomationService.js";
-import { postSaleDispatch } from "../finance/ledgerService.js";
+import { autoFulfilAndDispatchOrder, autoReserveOrder } from "./fulfilmentAutomationService.js";
+import { postSaleDispatch, postRefund } from "../finance/ledgerService.js";
 import { deleteSalesOrder } from "../admin/deletionService.js";
 import { prisma } from "../../lib/prisma.js";
 
@@ -158,10 +164,26 @@ const cancelSchema = z.object({
   approvedByUserId: z.string().uuid().optional(),
 });
 
+const cancelOrderSchema = z.object({
+  reason: z.string().min(1),
+  feeChargedAmount: z.number().positive().optional(),
+  feeBeneficiary: z.string().optional(),
+  payingAccountId: z.string().uuid().optional(),
+});
+
 const createReturnRequestSchema = z.object({ orderId: z.string().uuid() });
+
+const createReturnRequestLineSchema = z.object({
+  returnRequestId: z.string().uuid(),
+  orderLineId: z.string().uuid(),
+  requestedQuantity: z.number().positive(),
+  reason: z.string().min(1),
+  notes: z.string().optional(),
+});
 
 const receiveReturnLineSchema = z.object({
   returnRequestId: z.string().uuid(),
+  returnRequestLineId: z.string().uuid().optional(),
   orderLineId: z.string().uuid(),
   costLayerId: z.string().uuid(),
   sourcePickAllocationId: z.string().uuid().optional(),
@@ -231,7 +253,7 @@ export async function salesRoutes(app: FastifyInstance) {
     { preHandler: requirePermission("return.process") },
     async () =>
       prisma.returnRequest.findMany({
-        include: { order: { include: { customer: true } }, lines: true },
+        include: { order: { include: { customer: true } }, lines: true, requestLines: true },
         orderBy: { createdAt: "desc" },
         take: 200,
       }),
@@ -267,7 +289,19 @@ export async function salesRoutes(app: FastifyInstance) {
         actorUserId: request.authUser!.id,
         actorHasPriceOverride: request.authUser!.permissions.has("price.override"),
       });
-      return reply.code(201).send(order);
+
+      // Reserve whatever's immediately available, best-effort — never fails
+      // order creation itself (the order is bookable regardless of current
+      // stock; a line left unreserved just shows up in `autoReservation.skipped`).
+      let autoReservation: { reserved: { lineId: string; quantity: string }[]; skipped: { lineId: string; reason: string }[] } | undefined;
+      try {
+        autoReservation = await autoReserveOrder(order.id);
+      } catch {
+        // Stock allocation genuinely failing (e.g. a concurrent-reservation
+        // conflict) shouldn't block the booking the order itself represents.
+      }
+
+      return reply.code(201).send({ ...order, autoReservation });
     },
   );
 
@@ -523,12 +557,46 @@ export async function salesRoutes(app: FastifyInstance) {
   );
 
   app.post(
+    "/sales/orders/:id/cancel",
+    { preHandler: requirePermission("order.create") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = cancelOrderSchema.parse(request.body);
+      try {
+        const result = await cancelOrder({ orderId: id, ...body, actorUserId: request.authUser!.id });
+        return reply.send(result);
+      } catch (err) {
+        return reply.code(409).send({ error: err instanceof Error ? err.message : "could_not_cancel" });
+      }
+    },
+  );
+
+  app.post(
     "/sales/returns",
     { preHandler: requirePermission("return.process") },
     async (request, reply) => {
       const body = createReturnRequestSchema.parse(request.body);
       const returnRequest = await createReturnRequest({ ...body, requestedByUserId: request.authUser!.id });
       return reply.code(201).send(returnRequest);
+    },
+  );
+
+  app.post(
+    "/sales/returns/lines/request",
+    { preHandler: requirePermission("return.process") },
+    async (request, reply) => {
+      const body = createReturnRequestLineSchema.parse(request.body);
+      const requestLine = await createReturnRequestLine(body);
+      return reply.code(201).send(requestLine);
+    },
+  );
+
+  app.get(
+    "/sales/returns/request-lines/:id/progress",
+    { preHandler: requirePermission("return.process") },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      return getReturnRequestLineProgress(id);
     },
   );
 
@@ -575,6 +643,10 @@ export async function salesRoutes(app: FastifyInstance) {
       const { id } = request.params as { id: string };
       const body = markRefundPaidSchema.parse(request.body);
       const refund = await markRefundPaid(id, body.paymentMethodAccountId);
+      // Previously only flipped the status label — the refund was marked
+      // "paid" but never actually posted to the ledger unless this exact
+      // document happened to go through recordSalesOrderRefund instead.
+      await postRefund(refund.id, request.authUser!.id);
       return reply.send(refund);
     },
   );

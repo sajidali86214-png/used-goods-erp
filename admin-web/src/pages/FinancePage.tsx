@@ -1,4 +1,4 @@
-import { Fragment, useState, type FormEvent } from "react";
+import { Fragment, useRef, useState, type FormEvent } from "react";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
 import { downloadCsv, toCsv } from "../lib/csv";
@@ -724,6 +724,11 @@ function ManualAdjustmentForm({
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Generated once when this form mounts (opening it fresh gets a new key),
+  // then reused across retries of the SAME submission — a double-click or a
+  // retry-after-network-error reuses this key and hits the server's
+  // already-posted guard instead of posting twice.
+  const idempotencyKey = useRef(crypto.randomUUID());
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -736,6 +741,7 @@ function ManualAdjustmentForm({
         amount: Number(amount),
         currencyId: account.currencyId,
         reason,
+        idempotencyKey: idempotencyKey.current,
       });
       onPosted();
     } catch (err) {

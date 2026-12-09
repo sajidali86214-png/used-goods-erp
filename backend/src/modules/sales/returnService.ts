@@ -12,8 +12,46 @@ export async function createReturnRequest(params: { orderId: string; requestedBy
   });
 }
 
+/**
+ * The customer's stated claim — "they say they're returning N of this
+ * line" — recorded before anything is physically received. No stock/ledger
+ * effect; it only exists so `getReturnRequestLineProgress` can show what's
+ * still outstanding against it.
+ */
+export async function createReturnRequestLine(params: {
+  returnRequestId: string;
+  orderLineId: string;
+  requestedQuantity: Decimal | number;
+  reason: string;
+  notes?: string;
+}) {
+  return prisma.returnRequestLine.create({
+    data: {
+      returnRequestId: params.returnRequestId,
+      orderLineId: params.orderLineId,
+      requestedQuantity: new Decimal(params.requestedQuantity),
+      reason: params.reason,
+      notes: params.notes,
+    },
+  });
+}
+
+/** "5 requested / 3 received / 2 still pending" — receivedQuantity sums every ReturnLine physical receipt stamped with this claim's id, across however many partial receives it took. */
+export async function getReturnRequestLineProgress(returnRequestLineId: string) {
+  const claim = await prisma.returnRequestLine.findUniqueOrThrow({ where: { id: returnRequestLineId } });
+  const receipts = await prisma.returnLine.findMany({ where: { returnRequestLineId } });
+  const receivedQuantity = sumDecimal(receipts.map((r) => r.quantity));
+  return {
+    returnRequestLineId,
+    requestedQuantity: claim.requestedQuantity,
+    receivedQuantity,
+    pendingQuantity: claim.requestedQuantity.minus(receivedQuantity),
+  };
+}
+
 interface ReceiveReturnLineInput {
   returnRequestId: string;
+  returnRequestLineId?: string; // which customer claim this physical receipt fulfils, if any
   orderLineId: string;
   costLayerId: string; // the cost layer these pieces were originally dispatched from
   sourcePickAllocationId?: string; // omit only when origin is uncertain
@@ -64,6 +102,17 @@ export async function receiveReturnLine(input: ReceiveReturnLineInput) {
       throw new Error(
         `Cannot return ${qty.toString()} — only ${totalDispatched.minus(totalReturnedSoFar).toString()} of this line's dispatched quantity remains returnable`,
       );
+    }
+
+    if (input.returnRequestLineId) {
+      const claim = await tx.returnRequestLine.findUniqueOrThrow({ where: { id: input.returnRequestLineId } });
+      const priorReceiptsForClaim = await tx.returnLine.findMany({ where: { returnRequestLineId: input.returnRequestLineId } });
+      const receivedSoFarForClaim = sumDecimal(priorReceiptsForClaim.map((r) => r.quantity));
+      if (receivedSoFarForClaim.plus(qty).greaterThan(claim.requestedQuantity)) {
+        throw new Error(
+          `Cannot receive ${qty.toString()} against this claim — only ${claim.requestedQuantity.minus(receivedSoFarForClaim).toString()} of the requested ${claim.requestedQuantity.toString()} is still pending`,
+        );
+      }
     }
 
     const costLayer = await tx.costLayer.findUniqueOrThrow({
@@ -125,6 +174,7 @@ export async function receiveReturnLine(input: ReceiveReturnLineInput) {
     return tx.returnLine.create({
       data: {
         returnRequestId: input.returnRequestId,
+        returnRequestLineId: input.returnRequestLineId,
         orderLineId: input.orderLineId,
         sourcePickAllocationId: input.sourcePickAllocationId,
         costLayerId: input.costLayerId,
@@ -300,6 +350,7 @@ export async function inspectReturnLine(params: {
           await tx.returnLine.create({
             data: {
               returnRequestId: returnLine.returnRequestId,
+              returnRequestLineId: returnLine.returnRequestLineId,
               orderLineId: returnLine.orderLineId,
               sourcePickAllocationId: returnLine.sourcePickAllocationId,
               costLayerId: destinationCostLayer.id,

@@ -1,6 +1,8 @@
+import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
-import { totalDispatchedForPick } from "./dispatchService.js";
+import { totalDispatchedForPick, totalDispatchedForLine } from "./dispatchService.js";
+import { postCancellationFee } from "../finance/ledgerService.js";
 
 interface CancelInput {
   reservationId: string;
@@ -165,4 +167,110 @@ export async function cancelReservedOrPickedQuantity(input: CancelInput) {
 
     return { cancellation, fromPicked, fromReservedUnpicked };
   });
+}
+
+interface CancelOrderInput {
+  orderId: string;
+  reason: string;
+  actorUserId: string;
+  feeChargedAmount?: Decimal | number;
+  feeBeneficiary?: string;
+  payingAccountId?: string; // required if feeChargedAmount is given — which account the fee actually came out of
+}
+
+/**
+ * The simple "Cancel Order" action: cancels every line's still-undispatched
+ * reserved/picked quantity (reusing cancelReservedOrPickedQuantity's already
+ * -correct per-reservation stock release, one call per active reservation),
+ * and marks the whole order fulfilmentStatus="cancelled" only if NOTHING on
+ * it had already shipped — a partial cancellation (some lines already
+ * dispatched) never relabels the whole order, since that portion needs the
+ * Returns flow instead, not a cancellation.
+ */
+export async function cancelOrder(input: CancelOrderInput) {
+  const order = await prisma.salesOrder.findUniqueOrThrow({
+    where: { id: input.orderId },
+    include: { lines: { include: { reservations: true } } },
+  });
+
+  const lineResults: { lineId: string; orderedQuantity: string; alreadyDispatchedQuantity: string; undispatchedQuantityCancelled: string }[] = [];
+  let firstAffectedLineId: string | null = null;
+  let anyDispatched = false;
+
+  for (const line of order.lines) {
+    const dispatchedForLine = await totalDispatchedForLine(line.id);
+    if (dispatchedForLine.greaterThan(0)) anyDispatched = true;
+
+    let lineCancelled = new Decimal(0);
+    for (const reservation of line.reservations) {
+      if (reservation.status === "released" || reservation.quantity.lessThanOrEqualTo(0)) continue;
+      const dispatchedForPicks = sumDecimal(
+        await Promise.all(
+          (await prisma.pickAllocation.findMany({ where: { orderLineId: line.id, costLayerId: reservation.costLayerId, gradeId: reservation.gradeId, binId: reservation.binId } })).map(
+            (p) => totalDispatchedForPick(p.id),
+          ),
+        ),
+      );
+      const cancellable = reservation.quantity.minus(dispatchedForPicks);
+      if (cancellable.lessThanOrEqualTo(0)) continue;
+
+      const { cancellation } = await cancelReservedOrPickedQuantity({
+        reservationId: reservation.id,
+        quantity: cancellable,
+        reason: input.reason,
+        actorUserId: input.actorUserId,
+      });
+      lineCancelled = lineCancelled.plus(cancellable);
+      if (!firstAffectedLineId) firstAffectedLineId = line.id;
+      void cancellation;
+    }
+
+    lineResults.push({
+      lineId: line.id,
+      orderedQuantity: line.quantity.toString(),
+      alreadyDispatchedQuantity: dispatchedForLine.toString(),
+      undispatchedQuantityCancelled: lineCancelled.toString(),
+    });
+  }
+
+  let feeCancellationId: string | null = null;
+  const feeAmount = input.feeChargedAmount !== undefined ? new Decimal(input.feeChargedAmount) : null;
+  if (feeAmount && feeAmount.greaterThan(0)) {
+    if (!input.payingAccountId) {
+      throw new Error("A paying account is required to record a cancellation fee");
+    }
+    const feeLineId = firstAffectedLineId ?? order.lines[0]?.id;
+    if (!feeLineId) throw new Error("Cannot record a cancellation fee on an order with no lines");
+    const feeCancellation = await prisma.cancellation.create({
+      data: {
+        orderLineId: feeLineId,
+        qty: 0,
+        reason: input.reason,
+        feeChargedAmount: feeAmount,
+        feeBeneficiary: input.feeBeneficiary,
+      },
+    });
+    await postCancellationFee(feeCancellation.id, input.payingAccountId, input.actorUserId);
+    feeCancellationId = feeCancellation.id;
+  }
+
+  // Only mark the whole order cancelled if nothing on it had already
+  // shipped — otherwise leave fulfilmentStatus alone (it's a partial
+  // cancellation; the dispatched portion belongs to the Returns flow).
+  if (!anyDispatched) {
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { fulfilmentStatus: "cancelled" } });
+  }
+
+  await prisma.auditEvent.create({
+    data: {
+      actorUserId: input.actorUserId,
+      action: "cancel_order",
+      entityType: "SalesOrder",
+      entityId: order.id,
+      reason: input.reason,
+      afterJson: { lines: lineResults, feeCancellationId, orderFullyCancelled: !anyDispatched },
+    },
+  });
+
+  return { lines: lineResults, orderFullyCancelled: !anyDispatched, feeCancellationId };
 }

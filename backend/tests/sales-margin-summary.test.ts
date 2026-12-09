@@ -68,7 +68,8 @@ describe("getSalesMarginSummary — booked-order margin breakdown", () => {
       actorUserId: user.id,
       actorHasPriceOverride: false,
     });
-    await prisma.salesOrder.update({ where: { id: order.id }, data: { status: "cancelled" } });
+    // fulfilmentStatus, not the dead `status` field, is what a real cancellation sets.
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { fulfilmentStatus: "cancelled" } });
 
     const summary = await getSalesMarginSummary({ from });
     expect(summary.grossSales.toNumber()).toBe(0);

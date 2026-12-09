@@ -118,3 +118,77 @@ export async function autoFulfilAndDispatchOrder(orderId: string, actorUserId: s
 
   return { fulfilled, skipped };
 }
+
+/**
+ * Reserves (never picks or dispatches) whatever's immediately available for
+ * a freshly-created order, best-effort — called right after createDraftOrder
+ * so "Booked Sales" and "reserved inventory" both update the moment an order
+ * exists, per the owner's spec, without waiting for a separate manual
+ * allocation step or the dispatch-triggering automation above. A line that
+ * can't be (fully) reserved is simply left as-is and reported in `skipped` —
+ * order creation itself never fails because of this, since the order is
+ * still valid/bookable even when nothing is on hand for it yet.
+ */
+export async function autoReserveOrder(orderId: string): Promise<{
+  reserved: { lineId: string; quantity: string }[];
+  skipped: { lineId: string; reason: string }[];
+}> {
+  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
+
+  const reserved: { lineId: string; quantity: string }[] = [];
+  const skipped: { lineId: string; reason: string }[] = [];
+
+  async function allocate(line: (typeof order.lines)[number], quantity: Decimal, allowedGradeIds: string[] | undefined): Promise<Decimal> {
+    const { candidates } = await suggestAllocation({ productId: line.productId, quantity, allowedGradeIds });
+    let reservedQty = new Decimal(0);
+    for (const candidate of candidates) {
+      await reserveStock({
+        orderLineId: line.id,
+        costLayerId: candidate.costLayerId,
+        gradeId: candidate.gradeId,
+        binId: candidate.binId,
+        quantity: candidate.quantity,
+      });
+      reservedQty = reservedQty.plus(candidate.quantity);
+    }
+    return reservedQty;
+  }
+
+  for (const line of order.lines) {
+    if (line.gradeRequirementType === "exact_composition" && line.exactGradeQuantities) {
+      const required = line.exactGradeQuantities as Record<string, string | number>;
+      let lineReserved = new Decimal(0);
+      let lineRequired = new Decimal(0);
+      for (const [gradeId, requiredQty] of Object.entries(required)) {
+        const req = new Decimal(requiredQty);
+        lineRequired = lineRequired.plus(req);
+        lineReserved = lineReserved.plus(await allocate(line, req, [gradeId]));
+      }
+      if (lineReserved.greaterThan(0)) reserved.push({ lineId: line.id, quantity: lineReserved.toString() });
+      if (lineReserved.lessThan(lineRequired)) {
+        skipped.push({ lineId: line.id, reason: "not enough saleable stock in one or more required grades" });
+      }
+      continue;
+    }
+
+    if (line.gradeRequirementType === "allowed_set" && line.allowedGradeIds.length !== 1) {
+      skipped.push({ lineId: line.id, reason: "restricted grade requirement — needs the detailed picker" });
+      continue;
+    }
+
+    const allowedGradeIds = line.gradeRequirementType === "allowed_set" ? line.allowedGradeIds : undefined;
+    const { fulfilledQty } = await suggestAllocation({ productId: line.productId, quantity: line.quantity, allowedGradeIds });
+    if (fulfilledQty.lessThanOrEqualTo(0)) {
+      skipped.push({ lineId: line.id, reason: "no saleable stock available" });
+      continue;
+    }
+
+    const lineReserved = await allocate(line, line.quantity, allowedGradeIds);
+    reserved.push({ lineId: line.id, quantity: lineReserved.toString() });
+    if (fulfilledQty.lessThan(line.quantity)) {
+      skipped.push({ lineId: line.id, reason: `only ${fulfilledQty.toString()} of ${line.quantity.toString()} ordered pieces had saleable stock` });
+    }
+  }
+
+  return { reserved, skipped };
+}
