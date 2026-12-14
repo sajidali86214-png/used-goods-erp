@@ -11,6 +11,7 @@ import {
   updateOrderLine,
   updateOrderStatus,
   setOrderExchangeRate,
+  attachDerivedStatus,
 } from "./salesOrderService.js";
 import { lockExchangeRate } from "../finance/currencyService.js";
 import { reserveStock, releaseReservation, suggestAllocation } from "./reservationService.js";
@@ -26,7 +27,7 @@ import {
   inspectReturnLine,
 } from "./returnService.js";
 import { createRefund, markRefundPaid } from "./refundService.js";
-import { recordSalesOrderPayment, recordSalesOrderRefund } from "../finance/paymentService.js";
+import { recordSalesOrderPayment } from "../finance/paymentService.js";
 import { autoFulfilAndDispatchOrder, autoReserveOrder } from "./fulfilmentAutomationService.js";
 import { postSaleDispatch, postRefund } from "../finance/ledgerService.js";
 import { deleteSalesOrder } from "../admin/deletionService.js";
@@ -78,28 +79,24 @@ const updateOrderSchema = z.object({
   commissionValue: z.number().nonnegative().optional(),
 });
 
+// Deliberately narrow: qcStatus is the one remaining label this route may
+// set, because it's a genuine human decision (an inspector's real pass/fail
+// call) with nothing to derive it from. paymentStatus/fulfilmentStatus and
+// the old quick-popup amount fields (paymentReceivedAmount/returnedQuantity/
+// refundAmount/cancellationAmount/refundAccountId) used to be settable here
+// too, with no check that any real transaction backed the value — a real
+// bug (an order could show "paid" with zero PaymentReceipt ever recorded).
+// Those are now ALWAYS derived (sales margin / payment / delivery progress
+// — see deriveOrderStatus/deriveDeliveryProgress/derivePaymentStatusDisplay
+// in salesOrderService.ts) or go through their own real action:
+// paymentStatus via POST /sales/orders/:id/record-payment,
+// fulfilmentStatus="cancelled" via POST /sales/orders/:id/cancel, returns
+// via the Returns module. The underlying `updateOrderStatus` service
+// function still accepts those fields — it's called internally with
+// already-derived values (e.g. recordSalesOrderPayment) — only this route's
+// schema is restricted.
 const updateOrderStatusSchema = z.object({
   qcStatus: z.enum(["pending", "approved", "rejected"]).optional(),
-  paymentStatus: z.enum(["unpaid", "partially_paid", "paid"]).optional(),
-  fulfilmentStatus: z.enum([
-    "unfulfilled",
-    "picking",
-    "packed",
-    "partially_dispatched",
-    "dispatched",
-    "partially_delivered",
-    "delivered",
-    "returned",
-    "cancelled",
-  ]).optional(),
-  paymentReceivedAmount: z.number().nonnegative().optional(),
-  returnedQuantity: z.number().nonnegative().optional(),
-  refundAmount: z.number().nonnegative().optional(),
-  cancellationAmount: z.number().nonnegative().optional(),
-  // When a refund/cancellation amount is given, this is the account it
-  // actually paid out from — required to post a real, linked refund
-  // instead of just recording the amount as a label.
-  refundAccountId: z.string().uuid().optional(),
 });
 
 const updateOrderLineSchema = z.object({
@@ -224,7 +221,9 @@ export async function salesRoutes(app: FastifyInstance) {
         orderBy: { createdAt: "desc" },
         take: 200,
       });
-      return orders.map((order) => ({ ...order, costSummary: computeOrderCostSummary(order) }));
+      return Promise.all(
+        orders.map(async (order) => ({ ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) })),
+      );
     },
   );
 
@@ -244,7 +243,7 @@ export async function salesRoutes(app: FastifyInstance) {
         },
       });
       if (!order) return reply.code(404).send({ error: "not_found" });
-      return { ...order, costSummary: computeOrderCostSummary(order) };
+      return { ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) };
     },
   );
 
@@ -447,27 +446,7 @@ export async function salesRoutes(app: FastifyInstance) {
       const { id } = request.params as { id: string };
       const body = updateOrderStatusSchema.parse(request.body);
       const order = await updateOrderStatus(id, body);
-
-      let fulfilmentAutomation: { fulfilled: { lineId: string; quantity: string }[]; skipped: { lineId: string; reason: string }[] } | undefined;
-      if (body.fulfilmentStatus === "dispatched" || body.fulfilmentStatus === "delivered") {
-        try {
-          fulfilmentAutomation = await autoFulfilAndDispatchOrder(id, request.authUser!.id);
-        } catch (err) {
-          fulfilmentAutomation = { fulfilled: [], skipped: [{ lineId: "*", reason: err instanceof Error ? err.message : "automation failed" }] };
-        }
-      }
-
-      const refundAmount = body.refundAmount ?? body.cancellationAmount;
-      let refundError: string | undefined;
-      if (refundAmount && refundAmount > 0 && body.refundAccountId) {
-        try {
-          await recordSalesOrderRefund({ orderId: id, amount: refundAmount, paymentMethodAccountId: body.refundAccountId, actorUserId: request.authUser!.id });
-        } catch (err) {
-          refundError = err instanceof Error ? err.message : "Could not post the refund";
-        }
-      }
-
-      return reply.send({ ...order, fulfilmentAutomation, refundError });
+      return reply.send(order);
     },
   );
 

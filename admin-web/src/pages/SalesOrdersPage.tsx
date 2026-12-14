@@ -1,4 +1,4 @@
-import { useState, useEffect, Fragment, type FormEvent } from "react";
+import { useState, useEffect, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
@@ -32,46 +32,26 @@ interface Grade {
   id: string;
   code: string;
 }
-interface Account {
-  id: string;
-  label: string;
-  kind: string;
+interface DeliveryProgress {
+  state: "Not Started" | "QC Pending" | "Ready to Dispatch" | "Partially Delivered" | "Delivered";
+  deliveredQuantity: string;
+  totalQuantity: string;
 }
 interface SalesOrder {
   id: string;
   orderNumber: string;
   externalOrderId: string | null;
-  status: string;
-  fulfilmentStatus: string;
-  paymentStatus: string;
-  qcStatus: string;
   currencyId: string;
-  paymentReceivedAmount: string | null;
-  returnedQuantity: string | null;
-  refundAmount: string | null;
-  cancellationAmount: string | null;
   customer: Customer;
   lines: { quantity: string }[];
   costSummary: { netTotal: string };
+  // Always derived server-side from real transactions — never a free-form
+  // label a user can set to anything (see salesOrderService.ts's
+  // deriveOrderStatus/deriveDeliveryProgress/derivePaymentStatusDisplay).
+  orderStatus: string;
+  deliveryProgress: DeliveryProgress;
+  paymentStatusDisplay: string;
 }
-
-const QC_STATUS_OPTIONS = ["pending", "approved", "rejected"];
-const FULFILMENT_STATUS_OPTIONS = [
-  "unfulfilled",
-  "picking",
-  "packed",
-  "partially_dispatched",
-  "dispatched",
-  "partially_delivered",
-  "delivered",
-  "returned",
-  "cancelled",
-];
-
-type PendingAction =
-  | { orderId: string; kind: "payment" }
-  | { orderId: string; kind: "return" }
-  | { orderId: string; kind: "cancel" };
 
 interface NewOrderLine {
   productId: string;
@@ -162,7 +142,6 @@ export function SalesOrdersPage() {
   const currencies = useFetch<Currency[]>("/settings/currencies");
   const products = useFetch<Product[]>("/products");
   const grades = useFetch<Grade[]>("/settings/grades");
-  const accounts = useFetch<Account[]>("/settings/accounts");
 
   const [draft, setDraft, clearDraft, draftSavedAt] = useDraft<NewOrderDraft>("new-sales-order", emptyNewOrderDraft());
   const {
@@ -250,65 +229,6 @@ export function SalesOrdersPage() {
   const setNewCustomerPhone = (v: string) => setNewCustomerDraft((d) => ({ ...d, phone: v }));
   const [customerError, setCustomerError] = useState<string | null>(null);
   const [savingCustomer, setSavingCustomer] = useState(false);
-
-  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusSaving, setStatusSaving] = useState(false);
-  const [fulfilmentNotice, setFulfilmentNotice] = useState<string | null>(null);
-
-  async function handleQcChange(orderId: string, qcStatus: string) {
-    setStatusError(null);
-    try {
-      await api.patch(`/sales/orders/${orderId}/status`, { qcStatus });
-      orders.reload();
-    } catch (err) {
-      setStatusError(err instanceof ApiError ? err.message : "Could not update QC status");
-    }
-  }
-
-  async function handleFulfilmentChange(orderId: string, fulfilmentStatus: string) {
-    setStatusError(null);
-    setFulfilmentNotice(null);
-    if (fulfilmentStatus === "returned") {
-      setPendingAction({ orderId, kind: "return" });
-      return;
-    }
-    if (fulfilmentStatus === "cancelled") {
-      setPendingAction({ orderId, kind: "cancel" });
-      return;
-    }
-    try {
-      const result = await api.patch<{
-        fulfilmentAutomation?: { fulfilled: { lineId: string; quantity: string }[]; skipped: { lineId: string; reason: string }[] };
-      }>(`/sales/orders/${orderId}/status`, { fulfilmentStatus });
-      const automation = result.fulfilmentAutomation;
-      if (automation) {
-        const fulfilledTotal = automation.fulfilled.reduce((sum, f) => sum + Number(f.quantity), 0);
-        const parts = [
-          fulfilledTotal > 0 && `${fulfilledTotal} piece(s) auto-reserved, picked, dispatched, and posted to the ledger`,
-          automation.skipped.length > 0 && `${automation.skipped.length} line(s) need attention: ${automation.skipped.map((s) => s.reason).join("; ")}`,
-        ].filter(Boolean);
-        if (parts.length > 0) setFulfilmentNotice(parts.join(" — "));
-      }
-      orders.reload();
-    } catch (err) {
-      setStatusError(err instanceof ApiError ? err.message : "Could not update fulfilment status");
-    }
-  }
-
-  async function handlePaymentChange(orderId: string, paymentStatus: string) {
-    setStatusError(null);
-    if (paymentStatus === "unpaid") {
-      try {
-        await api.patch(`/sales/orders/${orderId}/status`, { paymentStatus: "unpaid" });
-        orders.reload();
-      } catch (err) {
-        setStatusError(err instanceof ApiError ? err.message : "Could not update payment status");
-      }
-      return;
-    }
-    setPendingAction({ orderId, kind: "payment" });
-  }
 
   function customerLabel(c: Customer) {
     const locality = [c.city, c.country].filter(Boolean).join(", ");
@@ -409,8 +329,6 @@ export function SalesOrdersPage() {
       </div>
 
       {successMessage && !showForm && <div className="panel success-banner">{successMessage}</div>}
-      {fulfilmentNotice && <div className="panel success-banner">{fulfilmentNotice}</div>}
-      {statusError && !pendingAction && <div className="panel error-banner">{statusError}</div>}
 
       {showForm && (
         <form className="panel" onSubmit={handleCreate}>
@@ -707,21 +625,21 @@ export function SalesOrdersPage() {
             <thead>
               <tr>
                 <th>Order #</th>
-                <th>Platform order #</th>
+                <th>Platform Order #</th>
                 <th>Customer</th>
-                <th>Status</th>
-                <th>QC</th>
-                <th>Fulfilment</th>
-                <th>Payment</th>
-                <th>Lines</th>
-                <th>Pieces</th>
-                <th>Amount</th>
+                <th>Order Status</th>
+                <th>Delivery Progress</th>
+                <th>Payment Status</th>
+                <th>Total Pieces</th>
+                <th>Order Amount</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {orders.data.map((o) => (
-                <Fragment key={o.id}>
-                  <tr>
+              {orders.data.map((o) => {
+                const editable = (o.orderStatus === "Draft" || o.orderStatus === "Booked") && o.paymentStatusDisplay === "Unpaid";
+                return (
+                  <tr key={o.id}>
                     <td>
                       <Link to={`/sales/${o.id}`}>{o.orderNumber}</Link>
                     </td>
@@ -730,114 +648,32 @@ export function SalesOrdersPage() {
                       <Link to={`/customers/${o.customer.id}`}>{o.customer.name}</Link>
                     </td>
                     <td>
-                      <span className="badge">{o.status}</span>
+                      <span className="badge">{o.orderStatus}</span>
                     </td>
                     <td>
-                      {has("order.create") ? (
-                        <select value={o.qcStatus} onChange={(e) => handleQcChange(o.id, e.target.value)} style={{ fontSize: 12, padding: "2px 4px" }}>
-                          {QC_STATUS_OPTIONS.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="badge">{o.qcStatus}</span>
-                      )}
+                      <span className="badge">{o.deliveryProgress.state}</span>{" "}
+                      {Number(o.deliveryProgress.deliveredQuantity)} / {Number(o.deliveryProgress.totalQuantity)}
                     </td>
                     <td>
-                      {has("order.create") ? (
-                        <select
-                          value={o.fulfilmentStatus}
-                          onChange={(e) => handleFulfilmentChange(o.id, e.target.value)}
-                          style={{ fontSize: 12, padding: "2px 4px" }}
-                        >
-                          {FULFILMENT_STATUS_OPTIONS.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="badge">{o.fulfilmentStatus}</span>
-                      )}
+                      <span className="badge">{o.paymentStatusDisplay}</span>
                     </td>
-                    <td>
-                      {has("order.create") ? (
-                        <select
-                          value={o.paymentStatus}
-                          onChange={(e) => handlePaymentChange(o.id, e.target.value)}
-                          style={{ fontSize: 12, padding: "2px 4px" }}
-                        >
-                          <option value="unpaid">unpaid</option>
-                          <option value="partially_paid">partially paid</option>
-                          <option value="paid">paid</option>
-                        </select>
-                      ) : (
-                        <span className="badge">{o.paymentStatus}</span>
-                      )}
-                    </td>
-                    <td>{o.lines.length}</td>
                     <td>{o.lines.reduce((sum, l) => sum + Number(l.quantity), 0).toLocaleString()}</td>
                     <td>
                       {Number(o.costSummary?.netTotal ?? 0).toLocaleString()}{" "}
                       {currencies.data?.find((c) => c.id === o.currencyId)?.code ?? ""}
                     </td>
+                    <td>
+                      <Link to={`/sales/${o.id}`}>View</Link>
+                      {editable && has("order.create") && (
+                        <>
+                          {" · "}
+                          <Link to={`/sales/${o.id}`}>Edit</Link>
+                        </>
+                      )}
+                    </td>
                   </tr>
-                  {pendingAction?.orderId === o.id && pendingAction.kind === "payment" && (
-                    <tr>
-                      <td colSpan={10} style={{ background: "var(--panel-alt, #f6f7f9)" }}>
-                        <PaymentActionPopup
-                          orderId={o.id}
-                          accounts={accounts.data ?? []}
-                          onCancel={() => setPendingAction(null)}
-                          onRecorded={() => {
-                            setPendingAction(null);
-                            orders.reload();
-                          }}
-                        />
-                      </td>
-                    </tr>
-                  )}
-                  {pendingAction?.orderId === o.id && pendingAction.kind !== "payment" && (
-                    <tr>
-                      <td colSpan={10} style={{ background: "var(--panel-alt, #f6f7f9)" }}>
-                        <StatusActionPopup
-                          order={o}
-                          action={pendingAction}
-                          accounts={accounts.data ?? []}
-                          error={statusError}
-                          saving={statusSaving}
-                          onCancel={() => {
-                            setPendingAction(null);
-                            setStatusError(null);
-                          }}
-                          onOrderCancelled={() => {
-                            orders.reload();
-                          }}
-                          onSave={async (payload) => {
-                            setStatusSaving(true);
-                            setStatusError(null);
-                            try {
-                              const result = await api.patch<{ refundError?: string }>(`/sales/orders/${o.id}/status`, payload);
-                              if (result.refundError) {
-                                setStatusError(`Status saved, but the refund could not be posted: ${result.refundError}`);
-                              } else {
-                                setPendingAction(null);
-                              }
-                              orders.reload();
-                            } catch (err) {
-                              setStatusError(err instanceof ApiError ? err.message : "Could not save");
-                            } finally {
-                              setStatusSaving(false);
-                            }
-                          }}
-                        />
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -846,316 +682,3 @@ export function SalesOrdersPage() {
   );
 }
 
-function StatusActionPopup({
-  order,
-  action,
-  accounts,
-  error,
-  saving,
-  onCancel,
-  onSave,
-  onOrderCancelled,
-}: {
-  order: SalesOrder;
-  action: PendingAction;
-  accounts: Account[];
-  error: string | null;
-  saving: boolean;
-  onCancel: () => void;
-  onSave: (payload: Record<string, unknown>) => void;
-  onOrderCancelled: () => void;
-}) {
-  const [returnedQuantity, setReturnedQuantity] = useState(order.returnedQuantity ?? "");
-  const [refundAmount, setRefundAmount] = useState(order.refundAmount ?? "");
-  const [cancelReason, setCancelReason] = useState("");
-  const [feeChargedAmount, setFeeChargedAmount] = useState("");
-  const [feeBeneficiary, setFeeBeneficiary] = useState("Fleek");
-  const [refundAccountId, setRefundAccountId] = useState("");
-  const [feeAccountId, setFeeAccountId] = useState("");
-  const [cancelSubmitting, setCancelSubmitting] = useState(false);
-  const [cancelError, setCancelError] = useState<string | null>(null);
-  const [cancelResultNotice, setCancelResultNotice] = useState<string | null>(null);
-
-  if (action.kind === "return") {
-    const refundAmountNum = Number(refundAmount) || 0;
-    return (
-      <div style={{ padding: 12 }}>
-        <strong>Mark returned — {order.orderNumber}</strong>
-        {error && <div className="error-banner">{error}</div>}
-        <div className="form-row" style={{ marginTop: 6 }}>
-          <div className="field" style={{ maxWidth: 160 }}>
-            <label>Pieces returned</label>
-            <input type="number" min={0} value={returnedQuantity} onChange={(e) => setReturnedQuantity(e.target.value)} />
-          </div>
-          <div className="field" style={{ maxWidth: 200 }}>
-            <label>Refund amount</label>
-            <input type="number" min={0} step="0.01" value={refundAmount} onChange={(e) => setRefundAmount(e.target.value)} />
-          </div>
-          {refundAmountNum > 0 && (
-            <div className="field" style={{ maxWidth: 220 }}>
-              <label>Refund from account</label>
-              <select value={refundAccountId} onChange={(e) => setRefundAccountId(e.target.value)} required>
-                <option value="">Select...</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.label} ({a.kind})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-          <button
-            disabled={saving || (refundAmountNum > 0 && !refundAccountId)}
-            onClick={() =>
-              onSave({
-                fulfilmentStatus: "returned",
-                returnedQuantity: Number(returnedQuantity) || 0,
-                refundAmount: refundAmountNum,
-                refundAccountId: refundAmountNum > 0 ? refundAccountId : undefined,
-              })
-            }
-          >
-            {saving ? "Saving..." : "Save"}
-          </button>
-          <button type="button" className="secondary" onClick={onCancel}>
-            Cancel
-          </button>
-        </div>
-        <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 6 }}>
-          A refund amount posts a real, linked refund from the chosen account. The pieces returned label does not move stock automatically — use
-          the detailed Returns workflow to put inventory back into a specific grade.
-        </p>
-      </div>
-    );
-  }
-
-  const feeAmountNum = Number(feeChargedAmount) || 0;
-  const refundAmountNum = Number(refundAmount) || 0;
-
-  async function handleCancelOrder() {
-    setCancelError(null);
-    setCancelSubmitting(true);
-    try {
-      const result = await api.post<{
-        orderFullyCancelled: boolean;
-        lines: { alreadyDispatchedQuantity: string; undispatchedQuantityCancelled: string }[];
-      }>(`/sales/orders/${order.id}/cancel`, {
-        reason: cancelReason,
-        feeChargedAmount: feeAmountNum > 0 ? feeAmountNum : undefined,
-        feeBeneficiary: feeAmountNum > 0 ? feeBeneficiary : undefined,
-        payingAccountId: feeAmountNum > 0 ? feeAccountId : undefined,
-      });
-
-      if (refundAmountNum > 0 && refundAccountId) {
-        // A separate, optional step: money actually going back to the
-        // customer — independent of the marketplace fee above (money going
-        // out to the channel). Reuses the same refund-posting path the
-        // order-status PATCH already has, without also re-labelling
-        // fulfilmentStatus (cancelOrder above already set it correctly).
-        await api.patch(`/sales/orders/${order.id}/status`, { refundAmount: refundAmountNum, refundAccountId });
-      }
-
-      const alreadyShipped = result.lines.some((l) => Number(l.alreadyDispatchedQuantity) > 0);
-      setCancelResultNotice(
-        result.orderFullyCancelled
-          ? "Order cancelled — all reserved/picked stock released."
-          : `Partially cancelled — some pieces had already shipped${alreadyShipped ? " (use Returns for those)" : ""}.`,
-      );
-      onOrderCancelled();
-    } catch (err) {
-      setCancelError(err instanceof ApiError ? err.message : "Could not cancel this order");
-    } finally {
-      setCancelSubmitting(false);
-    }
-  }
-
-  return (
-    <div style={{ padding: 12 }}>
-      <strong>Cancel order — {order.orderNumber}</strong>
-      {cancelError && <div className="error-banner">{cancelError}</div>}
-      {cancelResultNotice && <div className="success-banner">{cancelResultNotice}</div>}
-      <div className="field" style={{ maxWidth: 400, marginTop: 6 }}>
-        <label>Reason</label>
-        <input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} required />
-      </div>
-      <div className="form-row" style={{ marginTop: 6 }}>
-        <div className="field" style={{ maxWidth: 200 }}>
-          <label>Marketplace/channel fee charged to us (optional)</label>
-          <input type="number" min={0} step="0.01" value={feeChargedAmount} onChange={(e) => setFeeChargedAmount(e.target.value)} />
-        </div>
-        {feeAmountNum > 0 && (
-          <>
-            <div className="field" style={{ maxWidth: 160 }}>
-              <label>Fee beneficiary</label>
-              <input value={feeBeneficiary} onChange={(e) => setFeeBeneficiary(e.target.value)} />
-            </div>
-            <div className="field" style={{ maxWidth: 220 }}>
-              <label>Fee paid from account</label>
-              <select value={feeAccountId} onChange={(e) => setFeeAccountId(e.target.value)} required>
-                <option value="">Select...</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.label} ({a.kind})
-                  </option>
-                ))}
-              </select>
-            </div>
-          </>
-        )}
-      </div>
-      <div className="form-row">
-        <div className="field" style={{ maxWidth: 200 }}>
-          <label>Refund to customer (optional)</label>
-          <input type="number" min={0} step="0.01" value={refundAmount} onChange={(e) => setRefundAmount(e.target.value)} />
-        </div>
-        {refundAmountNum > 0 && (
-          <div className="field" style={{ maxWidth: 220 }}>
-            <label>Refund from account</label>
-            <select value={refundAccountId} onChange={(e) => setRefundAccountId(e.target.value)} required>
-              <option value="">Select...</option>
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.label} ({a.kind})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
-      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-        <button
-          disabled={
-            cancelSubmitting ||
-            !cancelReason.trim() ||
-            (feeAmountNum > 0 && !feeAccountId) ||
-            (refundAmountNum > 0 && !refundAccountId)
-          }
-          onClick={handleCancelOrder}
-        >
-          {cancelSubmitting ? "Cancelling..." : "Cancel order"}
-        </button>
-        <button type="button" className="secondary" onClick={onCancel}>
-          Close
-        </button>
-      </div>
-    </div>
-  );
-}
-
-interface PaymentSummary {
-  nativeAmountDue: string;
-  nativeCurrencyId: string;
-  needsExchangeRate: boolean;
-  amountDue: string | null;
-  amountReceived: string;
-  outstanding: string | null;
-}
-
-/**
- * Replaces the old "just set a label" payment popup: this is the real
- * finance flow — creates + posts the customer receipt and syncs the
- * order's paymentStatus label in one call (see
- * POST /sales/orders/:id/record-payment), so there's nothing left to also
- * enter in Customer Receipts.
- */
-function PaymentActionPopup({
-  orderId,
-  accounts,
-  onCancel,
-  onRecorded,
-}: {
-  orderId: string;
-  accounts: Account[];
-  onCancel: () => void;
-  onRecorded: () => void;
-}) {
-  const summary = useFetch<PaymentSummary>(`/sales/orders/${orderId}/payment-summary`, [orderId]);
-  const needsExchangeRate = summary.data?.needsExchangeRate ?? false;
-  const outstanding = summary.data?.outstanding !== null && summary.data?.outstanding !== undefined ? Number(summary.data.outstanding) : 0;
-
-  const [amount, setAmount] = useState("");
-  const [destinationAccountId, setDestinationAccountId] = useState("");
-  const [receivedAt, setReceivedAt] = useState(() => new Date().toISOString().slice(0, 10));
-  const [bankReference, setBankReference] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  // Prefill the amount to the full outstanding balance once it's known —
-  // editable, so a partial payment is just as easy to enter.
-  useEffect(() => {
-    if (summary.data && !needsExchangeRate) setAmount((prev) => prev || outstanding.toFixed(2));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [summary.data]);
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    try {
-      await api.post(`/sales/orders/${orderId}/record-payment`, {
-        amount: Number(amount),
-        receivedAt: new Date(receivedAt).toISOString(),
-        destinationAccountId,
-        bankReference: bankReference || undefined,
-      });
-      onRecorded();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not record payment");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <form onSubmit={handleSubmit} style={{ padding: 12 }}>
-      <strong>Record a payment</strong>
-      <p style={{ fontSize: 12, color: "var(--text-muted)", margin: "4px 0" }}>
-        {!summary.data
-          ? "Loading balance..."
-          : needsExchangeRate
-            ? `This order is ${Number(summary.data.nativeAmountDue).toLocaleString()} in a non-PKR currency with no exchange rate set yet — set one on the order before recording a payment (edit the order, or use the "Set exchange rate" action on its detail page).`
-            : `Received ${Number(summary.data.amountReceived).toLocaleString()} of ${Number(summary.data.amountDue).toLocaleString()} due — outstanding ${outstanding.toLocaleString()}.`}
-      </p>
-      {error && <div className="error-banner">{error}</div>}
-      {!needsExchangeRate && (
-        <div className="form-row">
-          <div className="field" style={{ maxWidth: 160 }}>
-            <label>Amount received</label>
-            <input type="number" min={0.01} max={outstanding} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required />
-          </div>
-          <div className="field" style={{ maxWidth: 220 }}>
-            <label>Receiving account</label>
-            <select value={destinationAccountId} onChange={(e) => setDestinationAccountId(e.target.value)} required>
-              <option value="">Select...</option>
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.label} ({a.kind})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field" style={{ maxWidth: 160 }}>
-            <label>Payment date</label>
-            <input type="date" value={receivedAt} onChange={(e) => setReceivedAt(e.target.value)} required />
-          </div>
-          <div className="field" style={{ maxWidth: 200 }}>
-            <label>Reference (optional)</label>
-            <input value={bankReference} onChange={(e) => setBankReference(e.target.value)} placeholder="Bank/transaction ref" />
-          </div>
-        </div>
-      )}
-      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-        {!needsExchangeRate && (
-          <button type="submit" disabled={submitting || outstanding <= 0 || !destinationAccountId}>
-            {submitting ? "Recording..." : "Record payment"}
-          </button>
-        )}
-        <button type="button" className="secondary" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
-    </form>
-  );
-}

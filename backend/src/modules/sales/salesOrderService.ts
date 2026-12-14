@@ -1,7 +1,8 @@
 import { prisma } from "../../lib/prisma.js";
-import { Decimal } from "../../lib/money.js";
+import { Decimal, sumDecimal } from "../../lib/money.js";
 import { generateSequentialNumber } from "../../lib/sequentialNumber.js";
 import { convertOrderAmountToPkr } from "../finance/currencyService.js";
+import { totalDispatchedForLine } from "./dispatchService.js";
 
 export async function generateOrderNumber(): Promise<string> {
   return generateSequentialNumber({
@@ -363,4 +364,107 @@ export async function amendGradeRequirement(params: {
   });
 
   return updated;
+}
+
+export type OrderStatusLabel = "Draft" | "Booked" | "Processing" | "Partially Fulfilled" | "Fulfilled" | "Cancelled" | "Closed";
+export type DeliveryProgressLabel = "Not Started" | "QC Pending" | "Ready to Dispatch" | "Partially Delivered" | "Delivered";
+export type PaymentStatusDisplay = "Unpaid" | "Partially Paid" | "Paid" | "Refund Pending" | "Partially Refunded" | "Refunded";
+
+interface OrderForDerivedStatus {
+  id: string;
+  status: string;
+  qcStatus: string;
+  paymentStatus: string;
+  lines: { id: string; quantity: Decimal }[];
+}
+
+/**
+ * The ONE primary order status, always computed fresh from real
+ * transactions — never a free-form label a user can set to anything.
+ * Draft/Booked reuse the existing (previously dead past "confirmed")
+ * SalesOrder.status field; everything else is derived from actual dispatch
+ * (ShipmentLine, via the existing totalDispatchedForLine) and cancellation
+ * (Cancellation.qty — a fee-only row has qty=0 and contributes nothing)
+ * data. A later return never changes this: per spec, a return's own
+ * progress lives only in the Returns module, not here.
+ */
+export async function deriveOrderStatus(order: OrderForDerivedStatus): Promise<OrderStatusLabel> {
+  if (order.status === "draft") return "Draft";
+
+  const lineIds = order.lines.map((l) => l.id);
+  const totalOrdered = sumDecimal(order.lines.map((l) => l.quantity));
+  const dispatchedPerLine = await Promise.all(order.lines.map((l) => totalDispatchedForLine(l.id)));
+  const totalDispatched = sumDecimal(dispatchedPerLine);
+  const cancellations = lineIds.length > 0 ? await prisma.cancellation.findMany({ where: { orderLineId: { in: lineIds } } }) : [];
+  const totalCancelled = sumDecimal(cancellations.map((c) => c.qty));
+  const outstanding = totalOrdered.minus(totalDispatched).minus(totalCancelled);
+
+  if (outstanding.lessThanOrEqualTo(0)) {
+    if (totalDispatched.lessThanOrEqualTo(0)) return "Cancelled"; // nothing ever shipped
+    if (totalCancelled.greaterThan(0)) return "Closed"; // some shipped, the rest was cancelled — preserves delivered history
+    return "Fulfilled";
+  }
+  if (totalDispatched.greaterThan(0)) return "Partially Fulfilled";
+  const activeReservation =
+    lineIds.length > 0
+      ? await prisma.reservation.findFirst({ where: { orderLineId: { in: lineIds }, status: { not: "released" }, quantity: { gt: 0 } } })
+      : null;
+  return activeReservation ? "Processing" : "Booked"; // confirmed, nothing allocated yet (e.g. stock wasn't available at auto-reserve time)
+}
+
+/** "X of Y pieces delivered" plus the informational pre-dispatch state — nothing here is ever stored, only computed from ShipmentLine totals and the order's own qcStatus label. */
+export async function deriveDeliveryProgress(
+  order: OrderForDerivedStatus,
+): Promise<{ state: DeliveryProgressLabel; deliveredQuantity: Decimal; totalQuantity: Decimal }> {
+  const totalQuantity = sumDecimal(order.lines.map((l) => l.quantity));
+  const dispatchedPerLine = await Promise.all(order.lines.map((l) => totalDispatchedForLine(l.id)));
+  const deliveredQuantity = sumDecimal(dispatchedPerLine);
+
+  let state: DeliveryProgressLabel;
+  if (order.status === "draft") {
+    state = "Not Started";
+  } else if (totalQuantity.greaterThan(0) && deliveredQuantity.greaterThanOrEqualTo(totalQuantity)) {
+    state = "Delivered";
+  } else if (deliveredQuantity.greaterThan(0)) {
+    state = "Partially Delivered";
+  } else {
+    // A rejected QC needs the same human attention as a pending one — there's
+    // no separate "QC Rejected" state in the requested list, so it folds in here.
+    state = order.qcStatus === "approved" ? "Ready to Dispatch" : "QC Pending";
+  }
+
+  return { state, deliveredQuantity, totalQuantity };
+}
+
+/**
+ * Layers the refund lifecycle on top of the base paid/partially_paid/unpaid
+ * label, which recordSalesOrderPayment already derives correctly from real
+ * PaymentAllocation sums (Phase 1) — this function never second-guesses
+ * that part, it only adds Refund Pending/Partially Refunded/Refunded.
+ */
+export async function derivePaymentStatusDisplay(order: { id: string; paymentStatus: string }): Promise<PaymentStatusDisplay> {
+  const refunds = await prisma.refund.findMany({ where: { orderId: order.id } });
+  if (refunds.some((r) => r.status === "pending")) return "Refund Pending";
+
+  const totalRefunded = sumDecimal(refunds.filter((r) => r.status === "refunded").map((r) => r.amount));
+  if (totalRefunded.greaterThan(0)) {
+    const { amountReceived } = await getOrderPaymentSummary(order.id);
+    return totalRefunded.greaterThanOrEqualTo(amountReceived) ? "Refunded" : "Partially Refunded";
+  }
+
+  if (order.paymentStatus === "paid") return "Paid";
+  if (order.paymentStatus === "partially_paid") return "Partially Paid";
+  return "Unpaid";
+}
+
+/** Attaches all three derived indicators to an order for an API response — same spot computeOrderCostSummary's costSummary is already attached. */
+export async function attachDerivedStatus<T extends OrderForDerivedStatus>(
+  order: T,
+): Promise<T & { orderStatus: OrderStatusLabel; deliveryProgress: { state: DeliveryProgressLabel; deliveredQuantity: Decimal; totalQuantity: Decimal }; paymentStatusDisplay: PaymentStatusDisplay }> {
+  const [orderStatus, deliveryProgress, paymentStatusDisplay] = await Promise.all([
+    deriveOrderStatus(order),
+    deriveDeliveryProgress(order),
+    derivePaymentStatusDisplay(order),
+  ]);
+  return { ...order, orderStatus, deliveryProgress, paymentStatusDisplay };
 }

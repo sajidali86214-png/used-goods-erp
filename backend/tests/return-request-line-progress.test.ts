@@ -2,7 +2,7 @@ import { describe, it, expect, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
 import { prisma } from "../src/lib/prisma.js";
 import { seedSalesReferenceData, receiveSaleable } from "./salesHelpers.js";
-import { createDraftOrder } from "../src/modules/sales/salesOrderService.js";
+import { createDraftOrder, confirmOrder, deriveOrderStatus } from "../src/modules/sales/salesOrderService.js";
 import { suggestAllocation, reserveStock } from "../src/modules/sales/reservationService.js";
 import { pickFromReservation } from "../src/modules/sales/pickingService.js";
 import { dispatchPickAllocation } from "../src/modules/sales/dispatchService.js";
@@ -27,6 +27,7 @@ describe("ReturnRequestLine — expected (requested) vs. physically received", (
       actorHasPriceOverride: false,
       lines: [{ productId: product.id, quantity: 6, unitPrice: 50 }],
     });
+    await confirmOrder(order.id);
     const line = order.lines[0]!;
     const { candidates } = await suggestAllocation({ productId: product.id, quantity: 6 });
     const candidate = candidates[0]!;
@@ -34,6 +35,10 @@ describe("ReturnRequestLine — expected (requested) vs. physically received", (
     const pick = await pickFromReservation({ orderLineId: line.id, costLayerId: candidate.costLayerId, gradeId: candidate.gradeId, binId: candidate.binId, quantity: 6, pickerUserId: user.id });
     const { shipmentLine } = await dispatchPickAllocation({ pickAllocationId: pick.id, quantity: 6, actorUserId: user.id });
     await postSaleDispatch(shipmentLine.id, user.id);
+
+    const orderWithLines = () => prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id }, include: { lines: true } });
+    const statusBeforeReturn = await deriveOrderStatus(await orderWithLines());
+    expect(statusBeforeReturn).toBe("Fulfilled");
 
     const returnRequest = await createReturnRequest({ orderId: order.id, requestedByUserId: user.id });
     const claim = await createReturnRequestLine({
@@ -74,6 +79,12 @@ describe("ReturnRequestLine — expected (requested) vs. physically received", (
     progress = await getReturnRequestLineProgress(claim.id);
     expect(progress.receivedQuantity.toNumber()).toBe(5);
     expect(progress.pendingQuantity.toNumber()).toBe(0);
+
+    // The return doesn't retroactively change the order's own status — it's
+    // still "Fulfilled" even with 5 of its 6 pieces now physically returned;
+    // the return's own progress lives only in the Returns module.
+    const statusAfterReturn = await deriveOrderStatus(await orderWithLines());
+    expect(statusAfterReturn).toBe("Fulfilled");
 
     // A 6th piece is still within what was actually dispatched (6), but
     // exceeds this specific claim's requested 5 — must be rejected by the
