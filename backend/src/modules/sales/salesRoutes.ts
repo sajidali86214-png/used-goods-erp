@@ -106,6 +106,7 @@ const updateOrderLineSchema = z.object({
   discountType: z.enum(["percentage", "fixed"]).nullable().optional(),
   discountValue: z.number().nonnegative().optional(),
   taxesFees: z.number().nonnegative().optional(),
+  priceOverrideReason: z.string().optional(),
 });
 
 const setExchangeRateSchema = z.object({
@@ -379,7 +380,10 @@ export async function salesRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = updateOrderLineSchema.parse(request.body);
-      const line = await updateOrderLine(id, body);
+      const line = await updateOrderLine(id, body, {
+        actorUserId: request.authUser!.id,
+        actorHasPriceOverride: request.authUser!.permissions.has("price.override"),
+      });
       return reply.send(line);
     },
   );

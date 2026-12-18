@@ -1403,9 +1403,10 @@ model IdempotencyKey {
   key          String
   method       String
   path         String
+  userId       String
   statusCode   Int
   responseBody String
   createdAt    DateTime @default(now())
 
-  @@unique([key, method, path])
+  @@unique([key, method, path, userId])
 }

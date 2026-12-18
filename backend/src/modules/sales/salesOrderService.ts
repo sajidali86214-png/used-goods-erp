@@ -94,12 +94,37 @@ export function computeOrderCostSummary(order: OrderWithLinesForCostSummary) {
 }
 
 /**
+ * The price actually realized per unit once a line discount is applied — a
+ * percentage discount scales the unit price directly; a fixed discount is a
+ * whole-line amount, so it's spread evenly across the line's quantity first.
+ * Comparing THIS (not the gross unitPrice) against a product's minPrice is
+ * what a minimum-price floor is supposed to protect — a line priced at
+ * minPrice with a 20% discount bolted on afterward sells below the floor
+ * just as surely as typing a lower unitPrice would.
+ */
+function netUnitPriceAfterDiscount(
+  unitPrice: Decimal,
+  quantity: Decimal,
+  discountType: string | null | undefined,
+  discountValue: Decimal | null | undefined,
+): Decimal {
+  if (discountType === "percentage" && discountValue) {
+    return unitPrice.times(new Decimal(1).minus(discountValue.dividedBy(100)));
+  }
+  if (discountType === "fixed" && discountValue && quantity.greaterThan(0)) {
+    return unitPrice.minus(discountValue.dividedBy(quantity));
+  }
+  return unitPrice;
+}
+
+/**
  * Creates a draft sales order with its lines. Grade requirement types per
  * spec section 7.2. Any line priced below the product's configured
- * `minPrice` is a price override: it requires both the `price.override`
- * permission (checked here, not just hidden in the UI) and a reason, which
- * is recorded as an audit event — matching the permission matrix's
- * "discounts below limits" distinction between Manager/Owner and Seller.
+ * `minPrice` (after its own discount — see netUnitPriceAfterDiscount) is a
+ * price override: it requires both the `price.override` permission (checked
+ * here, not just hidden in the UI) and a reason, which is recorded as an
+ * audit event — matching the permission matrix's "discounts below limits"
+ * distinction between Manager/Owner and Seller.
  */
 export async function createDraftOrder(input: CreateOrderInput) {
   const overridesNeeded: { lineIndex: number; productId: string; unitPrice: Decimal; minPrice: Decimal; reason?: string }[] = [];
@@ -109,9 +134,14 @@ export async function createDraftOrder(input: CreateOrderInput) {
     if (line.unitPrice === undefined) continue;
     const product = await prisma.product.findUniqueOrThrow({ where: { id: line.productId } });
     if (product.minPrice === null) continue;
-    const unitPrice = new Decimal(line.unitPrice);
-    if (unitPrice.lessThan(product.minPrice)) {
-      overridesNeeded.push({ lineIndex: i, productId: line.productId, unitPrice, minPrice: product.minPrice, reason: line.priceOverrideReason });
+    const netUnitPrice = netUnitPriceAfterDiscount(
+      new Decimal(line.unitPrice),
+      new Decimal(line.quantity),
+      line.discountType,
+      line.discountValue !== undefined ? new Decimal(line.discountValue) : undefined,
+    );
+    if (netUnitPrice.lessThan(product.minPrice)) {
+      overridesNeeded.push({ lineIndex: i, productId: line.productId, unitPrice: netUnitPrice, minPrice: product.minPrice, reason: line.priceOverrideReason });
     }
   }
 
@@ -312,10 +342,47 @@ export async function updateOrderLine(
     discountType?: "percentage" | "fixed" | null;
     discountValue?: Decimal | number;
     taxesFees?: Decimal | number;
+    priceOverrideReason?: string;
   },
+  actor: { actorUserId: string; actorHasPriceOverride: boolean },
 ) {
   const line = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: lineId } });
   await assertOrderIsEditable(line.orderId);
+
+  // Same minPrice floor createDraftOrder enforces at creation — an edit that
+  // drops a line's post-discount price below it needs the same permission
+  // and audit trail, not a silent way around the check.
+  const effectiveUnitPrice = params.unitPrice !== undefined ? new Decimal(params.unitPrice) : line.unitPrice;
+  if (effectiveUnitPrice !== null) {
+    const product = await prisma.product.findUniqueOrThrow({ where: { id: line.productId } });
+    if (product.minPrice !== null) {
+      const effectiveQuantity = params.quantity !== undefined ? new Decimal(params.quantity) : line.quantity;
+      const effectiveDiscountType = params.discountType !== undefined ? params.discountType : line.discountType;
+      const effectiveDiscountValue = params.discountValue !== undefined ? new Decimal(params.discountValue) : line.discountValue;
+      const netUnitPrice = netUnitPriceAfterDiscount(effectiveUnitPrice, effectiveQuantity, effectiveDiscountType, effectiveDiscountValue);
+
+      if (netUnitPrice.lessThan(product.minPrice)) {
+        if (!actor.actorHasPriceOverride) {
+          throw new Error("This line is priced below the product's minimum price — requires price.override permission");
+        }
+        if (!params.priceOverrideReason) {
+          throw new Error("Line is priced below minimum and needs a priceOverrideReason");
+        }
+        await prisma.auditEvent.create({
+          data: {
+            actorUserId: actor.actorUserId,
+            action: "price_override",
+            entityType: "SalesOrderLine",
+            entityId: lineId,
+            beforeJson: { minPrice: product.minPrice.toString() },
+            afterJson: { unitPrice: netUnitPrice.toString() },
+            reason: params.priceOverrideReason,
+          },
+        });
+      }
+    }
+  }
+
   return prisma.salesOrderLine.update({
     where: { id: lineId },
     data: {
