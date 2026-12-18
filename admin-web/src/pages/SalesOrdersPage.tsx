@@ -136,7 +136,12 @@ function lineTotal(line: NewOrderLine): number {
 
 export function SalesOrdersPage() {
   const { has } = useAuth();
-  const orders = useFetch<SalesOrder[]>("/sales/orders");
+  // The backend now paginates this list (docs/06-fleek-order-flow.md Part C11)
+  // — { orders, total, page, pageSize } instead of a bare array. Part F
+  // redesigns this page around that (tabs, stage counts, real pagination);
+  // this just unwraps .orders so the page still works until then.
+  const ordersPage = useFetch<{ orders: SalesOrder[]; total: number; page: number; pageSize: number }>("/sales/orders");
+  const orders = { ...ordersPage, data: ordersPage.data?.orders };
   const customers = useFetch<Customer[]>("/customers");
   const channels = useFetch<Channel[]>("/settings/channels");
   const currencies = useFetch<Currency[]>("/settings/currencies");

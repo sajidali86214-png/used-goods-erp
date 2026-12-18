@@ -32,7 +32,7 @@ import { runSerializable } from "../../lib/transaction.js";
  * consistent snapshot or roll back together with whatever triggered it.
  */
 
-interface LedgerEntryInput {
+export interface LedgerEntryInput {
   accountId: string;
   direction: "debit" | "credit";
   amount: Decimal | number;
@@ -41,6 +41,14 @@ interface LedgerEntryInput {
   // GRN's Dr Inventory / Cr GRNI when the receipt is reversed) — first real
   // use of this schema field. Omitted for an ordinary (non-reversing) entry.
   reversalOfId?: string;
+  // Memo only (docs/06-fleek-order-flow.md Part B7) — `amount`/`currencyId`
+  // above stay PKR and are what this posting actually balances on. These
+  // three let a Fleek (GBP) entry keep its original-currency figure next to
+  // the PKR amount for reports, without the ledger itself ever holding a
+  // foreign-currency balance.
+  foreignAmount?: Decimal | number;
+  foreignCurrencyId?: string;
+  exchangeRate?: Decimal | number;
 }
 
 /** Exported so other modules (stockService.ts, grnCorrectionService.ts) can post within their OWN transaction, same pattern used throughout this file. */
@@ -123,6 +131,9 @@ export async function postBalancedWithin(
           relatedDocumentType: params.relatedDocumentType,
           relatedDocumentId: params.relatedDocumentId,
           reversalOfId: e.reversalOfId,
+          foreignAmount: e.foreignAmount !== undefined ? new Decimal(e.foreignAmount) : undefined,
+          foreignCurrencyId: e.foreignCurrencyId,
+          exchangeRate: e.exchangeRate !== undefined ? new Decimal(e.exchangeRate) : undefined,
         },
       }),
     ),
@@ -407,7 +418,7 @@ export async function postCancellationFee(cancellationId: string, payingAccountI
  * order posted zero ledger entries because the old assertPkr check threw
  * and the caller silently swallowed it).
  */
-async function resolveOrderPkrRate(
+export async function resolveOrderPkrRate(
   tx: Prisma.TransactionClient,
   order: { id: string; orderNumber: string; currencyId: string; exchangeRateSnapshotId: string | null },
   pkrCurrencyId: string,

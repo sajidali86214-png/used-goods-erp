@@ -102,7 +102,7 @@ export function computeOrderCostSummary(order: OrderWithLinesForCostSummary) {
  * minPrice with a 20% discount bolted on afterward sells below the floor
  * just as surely as typing a lower unitPrice would.
  */
-function netUnitPriceAfterDiscount(
+export function netUnitPriceAfterDiscount(
   unitPrice: Decimal,
   quantity: Decimal,
   discountType: string | null | undefined,

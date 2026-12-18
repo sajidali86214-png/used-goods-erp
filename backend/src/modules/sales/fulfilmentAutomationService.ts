@@ -29,7 +29,11 @@ import { postSaleDispatch } from "../finance/ledgerService.js";
  * skipped (not fabricated) and reported back as unfulfilled, rather than
  * failing the whole status update.
  */
-export async function autoFulfilAndDispatchOrder(orderId: string, actorUserId: string) {
+export async function autoFulfilAndDispatchOrder(
+  orderId: string,
+  actorUserId: string,
+  options?: { skipLedgerPosting?: boolean }, // Fleek orders post revenue at QC, not at dispatch (docs/06-fleek-order-flow.md Part C2) — same pick/dispatch, just no postSaleDispatch call
+) {
   const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
 
   const fulfilled: { lineId: string; quantity: string }[] = [];
@@ -63,7 +67,9 @@ export async function autoFulfilAndDispatchOrder(orderId: string, actorUserId: s
         quantity: candidate.quantity,
         actorUserId,
       });
-      await postSaleDispatch(shipmentLine.id, actorUserId);
+      if (!options?.skipLedgerPosting) {
+        await postSaleDispatch(shipmentLine.id, actorUserId);
+      }
       dispatched = dispatched.plus(candidate.quantity);
       void reservation;
     }

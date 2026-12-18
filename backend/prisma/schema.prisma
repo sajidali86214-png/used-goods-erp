@@ -1036,14 +1036,15 @@ model SalesOrderLine {
 // sent back. dispatchedQty is a snapshot (not re-derived later) so a QC
 // result stays meaningful even if the line itself changes afterward.
 model QcResultLine {
-  id            String   @id @default(uuid())
-  branchId      String   @default("00000000-0000-0000-0000-000000000001")
-  orderId       String
-  orderLineId   String
-  dispatchedQty Decimal  @db.Decimal(18, 4)
-  keptQty       Decimal  @db.Decimal(18, 4)
-  rejectedQty   Decimal  @db.Decimal(18, 4)
-  createdAt     DateTime @default(now())
+  id              String   @id @default(uuid())
+  branchId        String   @default("00000000-0000-0000-0000-000000000001")
+  orderId         String
+  orderLineId     String
+  dispatchedQty   Decimal  @db.Decimal(18, 4)
+  keptQty         Decimal  @db.Decimal(18, 4)
+  rejectedQty     Decimal  @db.Decimal(18, 4)
+  receivedBackQty Decimal  @default(0) @db.Decimal(18, 4) // how much of rejectedQty has been graded back to saleable so far (Part C4) — "X of Y returned pieces received"
+  createdAt       DateTime @default(now())
 
   branch    Branch         @relation(fields: [branchId], references: [id])
   order     SalesOrder     @relation(fields: [orderId], references: [id])

@@ -6,6 +6,7 @@ export async function createRefund(params: {
   returnRequestId?: string;
   amount: Decimal | number;
   currencyId: string;
+  settledBy?: "bank" | "fleek_deduction";
 }) {
   return prisma.refund.create({
     data: {
@@ -14,7 +15,16 @@ export async function createRefund(params: {
       amount: new Decimal(params.amount),
       currencyId: params.currencyId,
       status: "pending",
+      settledBy: params.settledBy ?? "bank",
     },
+  });
+}
+
+/** Marks a settledBy="fleek_deduction" refund as cleared once it appears as a refund_deduction line on a FleekPayout — no paymentMethodAccountId, since no cash actually moved through our own accounts. */
+export async function markRefundSettledByFleekDeduction(refundId: string) {
+  return prisma.refund.update({
+    where: { id: refundId },
+    data: { status: "refunded", paidAt: new Date() },
   });
 }
 

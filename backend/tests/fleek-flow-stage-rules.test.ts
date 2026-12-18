@@ -1,0 +1,164 @@
+import { describe, it, expect, afterAll } from "vitest";
+import { randomUUID } from "node:crypto";
+import { prisma } from "../src/lib/prisma.js";
+import { receiveSaleable, seedSalesReferenceData } from "./salesHelpers.js";
+import { createDraftOrder, confirmOrder } from "../src/modules/sales/salesOrderService.js";
+import { lockExchangeRate } from "../src/modules/finance/currencyService.js";
+import { getAccountBalance } from "../src/modules/finance/ledgerService.js";
+import {
+  acceptFleekOrder,
+  dispatchFleekOrder,
+  recordQcResult,
+  recordFleekPayout,
+  cancelFleekOrder,
+  markDelivered,
+  autoCloseFleekOrders,
+} from "../src/modules/sales/fleekFlowService.js";
+
+afterAll(async () => {
+  await prisma.$disconnect();
+});
+
+async function gbpCurrency() {
+  return prisma.currency.upsert({ where: { code: "GBP" }, update: {}, create: { code: "GBP", symbol: "£" } });
+}
+
+async function fleekChannel(refundWindowDays = 30) {
+  const existing = await prisma.salesChannel.findFirst({ where: { code: "fleek-stage-rules" } });
+  if (existing) return existing;
+  return prisma.salesChannel.create({
+    data: { code: "fleek-stage-rules", label: "Fleek (test)", flowType: "fleek", refundWindowDays },
+  });
+}
+
+async function setupAcceptedOrder(params: { quantity: number; unitPrice: number; rate: number }) {
+  const { bin, currency: pkr, gradeByCode, user, customer } = await seedSalesReferenceData();
+  const channel = await fleekChannel();
+  const gbp = await gbpCurrency();
+  const gradeA = gradeByCode.get("A")!;
+  const rate = await lockExchangeRate({ fromCurrencyId: gbp.id, toCurrencyId: pkr.id, rate: params.rate, source: "test" });
+
+  const product = (await seedSalesReferenceData()).product;
+  await receiveSaleable({ productId: product.id, binId: bin.id, currencyId: pkr.id, gradeId: gradeA.id, unitPrice: 100, quantity: params.quantity, actorUserId: user.id });
+
+  const order = await createDraftOrder({
+    channelId: channel.id,
+    customerId: customer.id,
+    currencyId: gbp.id,
+    exchangeRateSnapshotId: rate.id,
+    actorUserId: user.id,
+    actorHasPriceOverride: false,
+    lines: [{ productId: product.id, quantity: params.quantity, unitPrice: params.unitPrice }],
+  });
+  await confirmOrder(order.id);
+  await acceptFleekOrder(order.id, user.id);
+
+  return { order, product, bin, gradeA, user, gbp, pkr };
+}
+
+describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, payout validation, auto-close", () => {
+  it("a full QC rejection posts no revenue and no commission, moves all pieces to returning, and cancels the order", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 5, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+
+    const salesRevenue = await prisma.account.findFirstOrThrow({ where: { code: "SALES_REVENUE" } });
+    const revenueBefore = await getAccountBalance(salesRevenue.id);
+
+    const qc = await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 0 }], user.id);
+    expect(qc.qcResult).toBe("rejected");
+    expect(qc.order.stage).toBe("cancelled");
+    expect((await getAccountBalance(salesRevenue.id)).minus(revenueBefore).toNumber()).toBe(0);
+
+    const returningStates = await prisma.stockState.findMany({ where: { productId: line.productId, state: "returning_from_fleek" } });
+    expect(returningStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(5);
+  });
+
+  it("cancelling a dispatched order moves the dispatched pieces to returning, posts the fee, and never posts commission", async () => {
+    const { order, user, product } = await setupAcceptedOrder({ quantity: 4, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+
+    const commissionAccount = await prisma.account.findFirstOrThrow({ where: { code: "MARKETPLACE_COMMISSION" } });
+    const commissionBefore = await getAccountBalance(commissionAccount.id);
+    const marketplaceFees = await prisma.account.findFirstOrThrow({ where: { code: "MARKETPLACE_FEES" } });
+    const feesBefore = await getAccountBalance(marketplaceFees.id);
+
+    const cancelled = await cancelFleekOrder(order.id, { feeGbp: 3, reason: "fleek rejected the whole shipment" }, user.id);
+    expect(cancelled.stage).toBe("cancelled");
+    expect((await getAccountBalance(commissionAccount.id)).minus(commissionBefore).toNumber()).toBe(0);
+    expect((await getAccountBalance(marketplaceFees.id)).minus(feesBefore).toNumber()).toBe(3 * 375);
+
+    const returningStates = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
+    expect(returningStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(4);
+  });
+
+  it("rejects a payout whose lines don't sum to the stated amount, with the exact difference in the message", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 2, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 2 }], user.id);
+
+    const gbp = await gbpCurrency();
+    const receivingAccount = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+
+    await expect(
+      recordFleekPayout(
+        {
+          payoutDate: new Date(),
+          amountGbp: 40,
+          receivingAccountId: receivingAccount.id,
+          lines: [{ orderId: order.id, type: "order_settlement", amountGbp: 35 }], // short by 5
+        },
+        user.id,
+      ),
+    ).rejects.toThrow(/difference 5/);
+  });
+
+  it("rejects QC on an order still at 'accepted' (not yet dispatched) with a clear stage error", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 1, unitPrice: 20, rate: 375 });
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await expect(recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 1 }], user.id)).rejects.toThrow(/not "dispatched"/);
+  });
+
+  it("rejects dispatching the same order twice", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 1, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    await expect(dispatchFleekOrder(order.id, user.id)).rejects.toThrow(/not "accepted"/);
+  });
+
+  it("auto-closes a delivered order past its refund window with nothing open, but not one with a pending refund", async () => {
+    const past = await setupAcceptedOrder({ quantity: 1, unitPrice: 10, rate: 375 });
+    await dispatchFleekOrder(past.order.id, past.user.id);
+    const pastLine = (await prisma.salesOrderLine.findMany({ where: { orderId: past.order.id } }))[0]!;
+    await recordQcResult(past.order.id, [{ orderLineId: pastLine.id, keptQty: 1 }], past.user.id);
+    const gbp = await gbpCurrency();
+    const receivingAccount = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+    await recordFleekPayout(
+      { payoutDate: new Date(), amountGbp: 10, receivingAccountId: receivingAccount.id, lines: [{ orderId: past.order.id, type: "order_settlement", amountGbp: 10 }] },
+      past.user.id,
+    );
+    const longAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+    await markDelivered(past.order.id, longAgo, past.user.id);
+
+    const withRefund = await setupAcceptedOrder({ quantity: 1, unitPrice: 10, rate: 375 });
+    await dispatchFleekOrder(withRefund.order.id, withRefund.user.id);
+    const refundLine = (await prisma.salesOrderLine.findMany({ where: { orderId: withRefund.order.id } }))[0]!;
+    await recordQcResult(withRefund.order.id, [{ orderLineId: refundLine.id, keptQty: 1 }], withRefund.user.id);
+    const receivingAccount2 = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+    await recordFleekPayout(
+      { payoutDate: new Date(), amountGbp: 10, receivingAccountId: receivingAccount2.id, lines: [{ orderId: withRefund.order.id, type: "order_settlement", amountGbp: 10 }] },
+      withRefund.user.id,
+    );
+    await markDelivered(withRefund.order.id, longAgo, withRefund.user.id);
+    await prisma.refund.create({ data: { orderId: withRefund.order.id, amount: 1, currencyId: gbp.id, settledBy: "fleek_deduction", status: "pending" } });
+
+    const { closed } = await autoCloseFleekOrders(past.user.id);
+    expect(closed).toContain(past.order.id);
+    expect(closed).not.toContain(withRefund.order.id);
+
+    const closedOrder = await prisma.salesOrder.findUniqueOrThrow({ where: { id: past.order.id } });
+    expect(closedOrder.stage).toBe("closed");
+    const openOrder = await prisma.salesOrder.findUniqueOrThrow({ where: { id: withRefund.order.id } });
+    expect(openOrder.stage).toBe("delivered");
+  });
+});

@@ -21,6 +21,7 @@ import { postManualAdjustment } from "../admin/deletionService.js";
 import { mediaUrl } from "../media/storage.js";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal } from "../../lib/money.js";
+import { recordFleekPayout, listFleekPayoutOpenItems } from "../sales/fleekFlowService.js";
 
 /** receiptMediaAssetId is a plain reference (no Prisma relation), so attaching a viewable URL needs its own batch lookup rather than an `include`. */
 async function attachReceiptUrls<T extends { receiptMediaAssetId: string | null }>(rows: T[]): Promise<(T & { receiptUrl: string | null })[]> {
@@ -72,6 +73,23 @@ const createTransferSchema = z.object({
   toAccountId: z.string().uuid(),
   amount: z.number().positive(),
   occurredAt: z.coerce.date().optional(),
+});
+
+const fleekPayoutSchema = z.object({
+  payoutDate: z.coerce.date(),
+  amountGbp: z.number(),
+  receivingAccountId: z.string().uuid(),
+  reference: z.string().optional(),
+  notes: z.string().optional(),
+  lines: z
+    .array(
+      z.object({
+        orderId: z.string().uuid().optional(),
+        type: z.enum(["order_settlement", "shipping", "refund_deduction", "cancellation_fee", "other_deduction"]),
+        amountGbp: z.number(),
+      }),
+    )
+    .min(1),
 });
 
 const createExpenseSchema = z.object({
@@ -351,6 +369,35 @@ export async function financeRoutes(app: FastifyInstance) {
       const body = z.object({ reason: z.string().min(1) }).parse(request.body);
       const lock = await reopenPeriod({ periodLockId: id, reopenedByUserId: request.authUser!.id, reason: body.reason });
       return reply.send(lock);
+    },
+  );
+
+  // --- Fleek payouts (docs/06-fleek-order-flow.md Part C5/C11) ---
+
+  app.get(
+    "/finance/fleek-payouts",
+    { preHandler: requirePermission("finance.payment") },
+    async () =>
+      prisma.fleekPayout.findMany({
+        include: { lines: true },
+        orderBy: { payoutDate: "desc" },
+        take: 200,
+      }),
+  );
+
+  app.get(
+    "/finance/fleek-payouts/open-items",
+    { preHandler: requirePermission("finance.payment") },
+    async () => listFleekPayoutOpenItems(),
+  );
+
+  app.post(
+    "/finance/fleek-payouts",
+    { preHandler: requirePermission("finance.payment") },
+    async (request, reply) => {
+      const body = fleekPayoutSchema.parse(request.body);
+      const payout = await recordFleekPayout(body, request.authUser!.id);
+      return reply.code(201).send(payout);
     },
   );
 }
