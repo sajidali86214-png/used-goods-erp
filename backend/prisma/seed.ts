@@ -108,6 +108,10 @@ async function main() {
     { code: "BANK_CHARGES", label: "Bank Charges", nature: "expense" },
     { code: "OPERATING_EXPENSES", label: "Operating Expenses", nature: "expense" },
     { code: "MARKETPLACE_FEES", label: "Marketplace/Channel Fees", nature: "expense" },
+    { code: "FLEEK_RECEIVABLE", label: "Fleek Receivable", nature: "asset" },
+    { code: "MARKETPLACE_COMMISSION", label: "Marketplace Commission", nature: "expense" },
+    { code: "SHIPPING_EXPENSE", label: "Shipping Expense", nature: "expense" },
+    { code: "FX_GAIN_LOSS", label: "FX Gain/Loss", nature: "expense" },
   ];
   for (const account of controlAccounts) {
     const existingAccount = await prisma.account.findFirst({ where: { code: account.code } });
