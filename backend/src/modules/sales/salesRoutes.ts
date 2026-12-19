@@ -12,6 +12,8 @@ import {
   updateOrderStatus,
   setOrderExchangeRate,
   attachDerivedStatus,
+  deriveOrderTab,
+  type OrderTab,
 } from "./salesOrderService.js";
 import { lockExchangeRate } from "../finance/currencyService.js";
 import { reserveStock, releaseReservation, suggestAllocation } from "./reservationService.js";
@@ -41,6 +43,7 @@ import {
   markDelivered,
   recordPostDeliveryRefund,
   listNeedsAttention,
+  autoCloseFleekOrders,
 } from "./fleekFlowService.js";
 
 const createOrderSchema = z.object({
@@ -61,6 +64,8 @@ const createOrderSchema = z.object({
   shippingPerUnit: z.number().nonnegative().optional(),
   commissionType: z.enum(["percentage", "fixed"]).optional(),
   commissionValue: z.number().nonnegative().optional(),
+  bundleType: z.enum(["custom", "direct"]).optional(),
+  estimatedShipping: z.number().nonnegative().optional(),
   lines: z
     .array(
       z.object({
@@ -249,15 +254,48 @@ const fleekRefundSchema = z.object({
 });
 
 export async function salesRoutes(app: FastifyInstance) {
+  // One tab taxonomy for every channel (the owner's call — see deriveOrderTab):
+  // a Fleek order's own stage IS the tab; every other channel's tab is
+  // derived from the same orderStatus the rest of this page already shows.
+  // "refunds" and "needs_attention" are cross-cutting flags, not stages —
+  // an order can be e.g. both "delivered" and have an open refund.
+  async function classifyOrders<T extends { id: string; channelId: string; status: string; qcStatus: string; paymentStatus: string; stage: string; lines: { id: string; quantity: unknown }[] }>(
+    orders: T[],
+  ) {
+    const channels = await prisma.salesChannel.findMany({ where: { id: { in: [...new Set(orders.map((o) => o.channelId))] } } });
+    const flowTypeByChannelId = new Map(channels.map((c) => [c.id, c.flowType]));
+
+    const openRefundOrderIds = new Set(
+      (await prisma.refund.findMany({ where: { status: { in: ["pending", "partially_refunded"] } }, select: { orderId: true } })).map(
+        (r) => r.orderId,
+      ),
+    );
+    const needsAttentionOrderIds = new Set((await listNeedsAttention()).map((f) => f.orderId));
+
+    return Promise.all(
+      orders.map(async (order) => {
+        const flowType = flowTypeByChannelId.get(order.channelId) ?? "simple";
+        const tab = await deriveOrderTab(order as Parameters<typeof deriveOrderTab>[0], flowType);
+        return {
+          order,
+          isFleek: flowType === "fleek",
+          tab,
+          hasOpenRefund: openRefundOrderIds.has(order.id),
+          needsAttention: needsAttentionOrderIds.has(order.id),
+        };
+      }),
+    );
+  }
+
   app.get(
     "/sales/orders",
     { preHandler: requirePermission("order.create") },
     async (request) => {
-      const query = request.query as { stage?: string; search?: string; page?: string; pageSize?: string };
+      const query = request.query as { tab?: string; channelId?: string; search?: string; page?: string; pageSize?: string };
       const page = Math.max(1, parseInt(query.page ?? "1", 10) || 1);
       const pageSize = Math.min(200, Math.max(1, parseInt(query.pageSize ?? "25", 10) || 25));
 
-      const stageFilter = query.stage ? { stage: query.stage } : {};
+      const channelFilter = query.channelId ? { channelId: query.channelId } : {};
       const searchFilter = query.search
         ? {
             OR: [
@@ -266,33 +304,69 @@ export async function salesRoutes(app: FastifyInstance) {
             ],
           }
         : {};
-      const where = { ...stageFilter, ...searchFilter };
+      const where = { ...channelFilter, ...searchFilter };
 
-      const [total, orders] = await Promise.all([
-        prisma.salesOrder.count({ where }),
-        prisma.salesOrder.findMany({
-          where,
-          include: { customer: true, lines: true },
-          orderBy: { createdAt: "desc" },
-          skip: (page - 1) * pageSize,
-          take: pageSize,
-        }),
-      ]);
+      const candidates = await prisma.salesOrder.findMany({
+        where,
+        include: { customer: true, lines: true },
+        orderBy: { createdAt: "desc" },
+      });
 
+      const classified = await classifyOrders(candidates);
+      const filtered = classified.filter((c) => {
+        if (!query.tab || query.tab === "all") return true;
+        if (query.tab === "refunds") return c.hasOpenRefund;
+        if (query.tab === "needs_attention") return c.needsAttention;
+        return c.tab === query.tab;
+      });
+
+      const total = filtered.length;
+      const page_ = filtered.slice((page - 1) * pageSize, page * pageSize);
       const rows = await Promise.all(
-        orders.map(async (order) => ({ ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) })),
+        page_.map(async ({ order, tab, isFleek, hasOpenRefund, needsAttention }) => ({
+          ...(await attachDerivedStatus(order)),
+          costSummary: computeOrderCostSummary(order),
+          tab,
+          isFleek,
+          hasOpenRefund,
+          needsAttention,
+        })),
       );
       return { orders: rows, total, page, pageSize };
     },
   );
 
-  // Order counts per Fleek stage, for the Sales Orders list page's tab bar (Part F).
+  // Order counts per tab, for the Sales Orders list page's tab bar (Part F)
+  // — split by Fleek vs other channels, since this is one list for every
+  // channel, not a separate Fleek page (see deriveOrderTab).
   app.get(
     "/sales/orders/stage-counts",
     { preHandler: requirePermission("order.create") },
     async () => {
-      const counts = await prisma.salesOrder.groupBy({ by: ["stage"], _count: { _all: true } });
-      return Object.fromEntries(counts.map((c) => [c.stage, c._count._all]));
+      const orders = await prisma.salesOrder.findMany({ include: { lines: true } });
+      const classified = await classifyOrders(orders);
+
+      const tabs: (OrderTab | "refunds" | "needs_attention")[] = [
+        "accepted",
+        "dispatched",
+        "awaiting_payout",
+        "in_transit",
+        "delivered",
+        "cancelled",
+        "closed",
+        "refunds",
+        "needs_attention",
+      ];
+      const counts: Record<string, { total: number; fleek: number; other: number }> = {
+        all: { total: classified.length, fleek: classified.filter((c) => c.isFleek).length, other: classified.filter((c) => !c.isFleek).length },
+      };
+      for (const tab of tabs) {
+        const inTab = classified.filter((c) =>
+          tab === "refunds" ? c.hasOpenRefund : tab === "needs_attention" ? c.needsAttention : c.tab === tab,
+        );
+        counts[tab] = { total: inTab.length, fleek: inTab.filter((c) => c.isFleek).length, other: inTab.filter((c) => !c.isFleek).length };
+      }
+      return counts;
     },
   );
 
@@ -316,10 +390,13 @@ export async function salesRoutes(app: FastifyInstance) {
           shipments: { include: { lines: true } },
           returnRequests: true,
           refunds: true,
+          qcResultLines: true,
         },
       });
       if (!order) return reply.code(404).send({ error: "not_found" });
-      return { ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) };
+      // channelId is a plain reference, not a Prisma relation (see this file's header) — fetched separately.
+      const channel = await prisma.salesChannel.findUnique({ where: { id: order.channelId }, select: { flowType: true, label: true } });
+      return { ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order), channelFlowType: channel?.flowType ?? null, channelLabel: channel?.label ?? null };
     },
   );
 
@@ -792,6 +869,19 @@ export async function salesRoutes(app: FastifyInstance) {
       const body = fleekRefundSchema.parse(request.body);
       const result = await recordPostDeliveryRefund(id, body, request.authUser!.id);
       return reply.code(201).send(result);
+    },
+  );
+
+  // Manual trigger for C9's close-eligibility check — same function as the
+  // (not-yet-scheduled) daily cron, scoped here to report on just this one
+  // order rather than every Fleek order at once.
+  app.post(
+    "/sales/orders/:id/fleek/close-now",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const { closed } = await autoCloseFleekOrders(request.authUser!.id);
+      return reply.send({ closed: closed.includes(id) });
     },
   );
 

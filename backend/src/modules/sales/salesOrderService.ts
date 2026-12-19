@@ -36,6 +36,11 @@ interface CreateOrderInput {
   shippingPerUnit?: Decimal | number;
   commissionType?: "percentage" | "fixed";
   commissionValue?: Decimal | number;
+  // Fleek-only (docs/06-fleek-order-flow.md Part F2): custom bundle shows an
+  // estimated shipping cost pre-payout; direct bundle never involves our
+  // books (customer pays Fleek directly) and has none.
+  bundleType?: "custom" | "direct";
+  estimatedShipping?: Decimal | number;
   lines: CreateOrderLineInput[];
   actorUserId: string;
   actorHasPriceOverride: boolean;
@@ -153,6 +158,15 @@ export async function createDraftOrder(input: CreateOrderInput) {
     throw new Error(`Line ${missingReason.lineIndex + 1} is priced below minimum and needs a priceOverrideReason`);
   }
 
+  if (input.externalOrderId) {
+    const duplicate = await prisma.salesOrder.findFirst({
+      where: { channelId: input.channelId, externalOrderId: input.externalOrderId },
+    });
+    if (duplicate) {
+      throw new Error(`This platform order ID is already entered as ${duplicate.orderNumber}`);
+    }
+  }
+
   const orderNumber = await generateOrderNumber();
   const order = await prisma.salesOrder.create({
     data: {
@@ -166,6 +180,8 @@ export async function createDraftOrder(input: CreateOrderInput) {
       shippingPerUnit: input.shippingPerUnit !== undefined ? new Decimal(input.shippingPerUnit) : undefined,
       commissionType: input.commissionType,
       commissionValue: input.commissionValue !== undefined ? new Decimal(input.commissionValue) : undefined,
+      bundleType: input.bundleType,
+      estimatedShipping: input.estimatedShipping !== undefined ? new Decimal(input.estimatedShipping) : undefined,
       status: "draft",
       lines: {
         create: input.lines.map((line) => ({
@@ -534,4 +550,37 @@ export async function attachDerivedStatus<T extends OrderForDerivedStatus>(
     derivePaymentStatusDisplay(order),
   ]);
   return { ...order, orderStatus, deliveryProgress, paymentStatusDisplay };
+}
+
+export type OrderTab = "accepted" | "dispatched" | "awaiting_payout" | "in_transit" | "delivered" | "cancelled" | "closed";
+
+/**
+ * One tab taxonomy for every channel (the owner's call — a single Sales
+ * Orders list, not a separate Fleek page): a Fleek order's own stage engine
+ * (fleekFlowService.ts) IS the tab directly. Every other channel has no
+ * such engine, so its tab is derived from the same orderStatus everything
+ * else on this page already uses — Draft/Booked fold into "accepted"
+ * (nothing's moved yet), Processing/Partially Fulfilled into "dispatched",
+ * Fulfilled into "delivered". A non-Fleek order never lands in
+ * "awaiting_payout" or "in_transit" — those are Fleek-specific waiting
+ * states with no equivalent elsewhere.
+ */
+export async function deriveOrderTab(order: OrderForDerivedStatus & { stage: string }, channelFlowType: string): Promise<OrderTab> {
+  if (channelFlowType === "fleek") {
+    return order.stage as OrderTab;
+  }
+  switch (await deriveOrderStatus(order)) {
+    case "Draft":
+    case "Booked":
+      return "accepted";
+    case "Processing":
+    case "Partially Fulfilled":
+      return "dispatched";
+    case "Fulfilled":
+      return "delivered";
+    case "Cancelled":
+      return "cancelled";
+    case "Closed":
+      return "closed";
+  }
 }

@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
 import { useFetch } from "../api/useFetch";
 import { api, ApiError } from "../api/client";
+import { labelFor } from "../lib/labels";
 
 interface Grade {
   id: string;
@@ -42,8 +43,17 @@ interface OrderLine {
 }
 interface ShipmentLine {
   id: string;
+  orderLineId: string;
   pickAllocationId: string | null;
   quantity: string;
+}
+interface QcResultLineData {
+  id: string;
+  orderLineId: string;
+  dispatchedQty: string;
+  keptQty: string;
+  rejectedQty: string;
+  receivedBackQty: string;
 }
 interface Shipment {
   id: string;
@@ -89,6 +99,21 @@ interface OrderDetail {
   orderStatus: string;
   deliveryProgress: DeliveryProgress;
   paymentStatusDisplay: string;
+  // Fleek flow (docs/06-fleek-order-flow.md) — null/absent for every other channel.
+  stage: string;
+  bundleType: "custom" | "direct" | null;
+  originalOrderValue: string | null;
+  commissionPct: string | null;
+  commissionAmountLocked: string | null;
+  estimatedShipping: string | null;
+  actualShipping: string | null;
+  qcResult: "all_approved" | "partly_approved" | "rejected" | null;
+  deliveredAt: string | null;
+  closedAt: string | null;
+  legacy: boolean;
+  qcResultLines: QcResultLineData[];
+  channelFlowType: string | null;
+  channelLabel: string | null;
 }
 interface PaymentSummary {
   nativeAmountDue: string;
@@ -112,6 +137,11 @@ interface Account {
 interface Currency {
   id: string;
   code: string;
+}
+interface Bin {
+  id: string;
+  code: string;
+  label: string;
 }
 
 interface AllocationCandidate {
@@ -137,6 +167,11 @@ export function SalesOrderDetailPage() {
   if (order.loading) return <p>Loading...</p>;
   if (!order.data) return <p>Order not found.</p>;
   const o = order.data;
+  const isFleek = o.channelFlowType === "fleek";
+  function reloadAll() {
+    order.reload();
+    paymentSummary.reload();
+  }
 
   function alreadyPicked(line: OrderLine): number {
     return line.pickAllocations.reduce((sum, p) => sum + Number(p.pickedQty), 0);
@@ -263,7 +298,7 @@ export function SalesOrderDetailPage() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <h1>{o.orderNumber}</h1>
         <div style={{ display: "flex", gap: 8 }}>
-          {o.paymentStatus === "unpaid" && has("order.create") && !editing && (
+          {!isFleek && o.paymentStatus === "unpaid" && has("order.create") && !editing && (
             <button onClick={() => setEditing(true)}>Edit order</button>
           )}
           {has("record.delete") && (
@@ -274,17 +309,30 @@ export function SalesOrderDetailPage() {
         </div>
       </div>
       {o.externalOrderId && (
-        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>Platform order #: {o.externalOrderId}</p>
+        <p style={{ color: "var(--text-muted)", fontSize: 13 }}>
+          {isFleek ? "Fleek order ID" : "Platform order #"}: {o.externalOrderId}
+        </p>
       )}
-      <p>
-        <Link to={`/customers/${o.customer.id}`}>{o.customer.name}</Link> · <span className="badge">{o.orderStatus}</span> ·{" "}
-        <span className="badge">{o.deliveryProgress.state}</span> ({Number(o.deliveryProgress.deliveredQuantity)}/
-        {Number(o.deliveryProgress.totalQuantity)} pcs) · <span className="badge">{o.paymentStatusDisplay}</span>
-      </p>
+      {isFleek ? (
+        <p>
+          <Link to={`/customers/${o.customer.id}`}>{o.customer.name}</Link> · {o.channelLabel ?? "Fleek"}
+          {o.legacy && (
+            <span className="badge" style={{ marginLeft: 8 }}>
+              legacy
+            </span>
+          )}
+        </p>
+      ) : (
+        <p>
+          <Link to={`/customers/${o.customer.id}`}>{o.customer.name}</Link> · <span className="badge">{o.orderStatus}</span> ·{" "}
+          <span className="badge">{o.deliveryProgress.state}</span> ({Number(o.deliveryProgress.deliveredQuantity)}/
+          {Number(o.deliveryProgress.totalQuantity)} pcs) · <span className="badge">{o.paymentStatusDisplay}</span>
+        </p>
+      )}
       <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
         Returns and refunds for this order are tracked in the <Link to="/returns">Returns module</Link> — search for order #{o.orderNumber}.
       </p>
-      {o.paymentStatus !== "unpaid" && (
+      {!isFleek && o.paymentStatus !== "unpaid" && (
         <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
           This order's financial terms (price, discount, shipping, commission) can no longer be edited — payment has already been received against it.
           Status below can still be updated any time.
@@ -292,27 +340,34 @@ export function SalesOrderDetailPage() {
       )}
       {error && <div className="error-banner">{error}</div>}
 
-      {has("order.create") && (
-        <OrderStatusPanel
-          order={o}
-          onChanged={() => {
-            order.reload();
-            paymentSummary.reload();
-          }}
-        />
+      {isFleek ? (
+        <FleekOrderPanel order={o} canAct={has("order.dispatch")} canRefund={has("refund.create")} onChanged={reloadAll} />
+      ) : (
+        <>
+          {has("order.create") && (
+            <OrderStatusPanel
+              order={o}
+              onChanged={() => {
+                order.reload();
+                paymentSummary.reload();
+              }}
+            />
+          )}
+
+          {has("order.create") && o.orderStatus !== "Cancelled" && o.orderStatus !== "Closed" && (
+            <CancelOrderPanel
+              order={o}
+              accounts={accounts.data ?? []}
+              onCancelled={() => {
+                order.reload();
+                paymentSummary.reload();
+              }}
+            />
+          )}
+        </>
       )}
 
-      {has("order.create") && o.orderStatus !== "Cancelled" && o.orderStatus !== "Closed" && (
-        <CancelOrderPanel
-          order={o}
-          accounts={accounts.data ?? []}
-          onCancelled={() => {
-            order.reload();
-            paymentSummary.reload();
-          }}
-        />
-      )}
-
+      {!isFleek && (
       <div className="panel">
         <h3>Payment</h3>
         {paymentSummary.data && !paymentSummary.data.needsExchangeRate && (
@@ -363,6 +418,7 @@ export function SalesOrderDetailPage() {
             />
           )}
       </div>
+      )}
 
       {editing && (
         <OrderEditPanel
@@ -379,16 +435,9 @@ export function SalesOrderDetailPage() {
       {o.lines.map((line) => {
         const picked = alreadyPicked(line);
         const remaining = Number(line.quantity) - picked;
-        return (
-          <div key={line.id} className="panel">
-            <h3>
-              {line.product.skuCode} — {line.product.name}
-            </h3>
-            <p>
-              Ordered {line.quantity} · Picked {picked} · Remaining {remaining}
-              {line.gradeRequirementType !== "none" && <span className="badge" style={{ marginLeft: 8 }}>{line.gradeRequirementType}</span>}
-            </p>
-
+        const qcLine = o.qcResultLines.find((q) => q.orderLineId === line.id);
+        const manualActions = (
+          <>
             {remaining > 0 && has("order.create") && line.gradeRequirementType === "none" && (
               <button onClick={() => handleFulfillLine(line)} disabled={busy === line.id}>
                 {busy === line.id ? "Working..." : `Fulfil ${remaining} (FIFO reserve + pick)`}
@@ -457,6 +506,35 @@ export function SalesOrderDetailPage() {
                 </tbody>
               </table>
             )}
+          </>
+        );
+        return (
+          <div key={line.id} className="panel">
+            <h3>
+              {line.product.skuCode} — {line.product.name}
+            </h3>
+            <p>
+              Ordered {line.quantity} · Picked {picked} · Remaining {remaining}
+              {line.gradeRequirementType !== "none" && <span className="badge" style={{ marginLeft: 8 }}>{line.gradeRequirementType}</span>}
+            </p>
+            {isFleek && qcLine && (
+              <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                QC: dispatched {Number(qcLine.dispatchedQty)} · kept {Number(qcLine.keptQty)} · rejected {Number(qcLine.rejectedQty)}
+                {Number(qcLine.rejectedQty) > Number(qcLine.receivedBackQty) &&
+                  ` (${Number(qcLine.rejectedQty) - Number(qcLine.receivedBackQty)} still returning)`}
+              </p>
+            )}
+
+            {isFleek
+              ? has("order.grade_amend") && (
+                  <details style={{ marginTop: 8 }}>
+                    <summary style={{ cursor: "pointer", fontSize: 12, color: "var(--text-muted)" }}>
+                      Advanced — manual reserve / pick / dispatch
+                    </summary>
+                    <div style={{ marginTop: 8 }}>{manualActions}</div>
+                  </details>
+                )
+              : manualActions}
           </div>
         );
       })}
@@ -606,6 +684,508 @@ function ExactCompositionPicker({
           </div>
         );
       })}
+    </div>
+  );
+}
+
+const FLEEK_STEPS = ["accepted", "dispatched", "awaiting_payout", "in_transit", "delivered", "closed"] as const;
+
+function netUnitPrice(line: OrderLine): number {
+  const unit = Number(line.unitPrice ?? 0);
+  const value = Number(line.discountValue ?? 0);
+  if (line.discountType === "percentage") return unit * (1 - value / 100);
+  if (line.discountType === "fixed" && Number(line.quantity) > 0) return unit - value / Number(line.quantity);
+  return unit;
+}
+
+function dispatchedQtyForLine(order: OrderDetail, line: OrderLine): number {
+  return order.shipments
+    .flatMap((s) => s.lines)
+    .filter((sl) => sl.orderLineId === line.id)
+    .reduce((sum, sl) => sum + Number(sl.quantity), 0);
+}
+
+function FleekOrderPanel({
+  order,
+  canAct,
+  canRefund,
+  onChanged,
+}: {
+  order: OrderDetail;
+  canAct: boolean;
+  canRefund: boolean;
+  onChanged: () => void;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [dialog, setDialog] = useState<"qc" | "delivered" | "refund" | "cancel" | "returned" | null>(null);
+  const [closeNowNotice, setCloseNowNotice] = useState<string | null>(null);
+  const [dispatchNotice, setDispatchNotice] = useState<string | null>(null);
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    setBusy(true);
+    try {
+      await action();
+      setDialog(null);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "That action could not be completed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDispatch() {
+    setError(null);
+    setDispatchNotice(null);
+    setBusy(true);
+    try {
+      const { skipped } = await api.post<{ skipped: { lineId: string; reason: string }[] }>(`/sales/orders/${order.id}/fleek/dispatch`, {});
+      if (skipped.length > 0) {
+        setDispatchNotice(
+          `Dispatched, but not everything could be shipped: ${skipped.map((s) => s.reason).join("; ")}. QC will only see what actually went out.`,
+        );
+      }
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not dispatch this order");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCloseNow() {
+    setError(null);
+    setBusy(true);
+    try {
+      const { closed } = await api.post<{ closed: boolean }>(`/sales/orders/${order.id}/fleek/close-now`, {});
+      setCloseNowNotice(closed ? "Closed." : "Not eligible to close yet (open refund, pieces still returning, or inside the refund window).");
+      if (closed) onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not check close-eligibility");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const cancelled = order.stage === "cancelled";
+  const stepIndex = FLEEK_STEPS.indexOf(order.stage as (typeof FLEEK_STEPS)[number]);
+
+  return (
+    <div className="panel">
+      <h3>Fleek order</h3>
+      {error && <div className="error-banner">{error}</div>}
+      {closeNowNotice && <div className="success-banner">{closeNowNotice}</div>}
+      {dispatchNotice && <div className="error-banner">{dispatchNotice}</div>}
+
+      {cancelled ? (
+        <p>
+          <span className="badge">Cancelled</span>
+        </p>
+      ) : (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+          {FLEEK_STEPS.map((step, i) => (
+            <span
+              key={step}
+              className="badge"
+              style={i === stepIndex ? { fontWeight: 700, background: "var(--accent, #2563eb)", color: "#fff" } : i < stepIndex ? { opacity: 0.6 } : undefined}
+            >
+              {labelFor(step)}
+            </span>
+          ))}
+        </div>
+      )}
+
+      <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        Order value £{Number(order.originalOrderValue ?? 0).toLocaleString()} · Commission {Number(order.commissionPct ?? 0)}% (£
+        {Number(order.commissionAmountLocked ?? 0).toLocaleString()})
+        {order.bundleType === "custom" && (
+          <>
+            {" "}
+            · Est. shipping £{Number(order.estimatedShipping ?? 0).toLocaleString()}
+            {order.actualShipping !== null && ` · Actual shipping £${Number(order.actualShipping).toLocaleString()}`}
+          </>
+        )}
+        {order.bundleType === "direct" && " · Direct bundle — shipping never posts to our books"}
+        {order.qcResult && ` · QC: ${labelFor(order.qcResult)}`}
+        {order.deliveredAt && ` · Delivered ${new Date(order.deliveredAt).toLocaleDateString()}`}
+      </p>
+
+      {!cancelled && canAct && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {order.stage === "accepted" && (
+            <button disabled={busy} onClick={handleDispatch}>
+              {busy ? "Working..." : "Dispatch"}
+            </button>
+          )}
+          {order.stage === "dispatched" && <button onClick={() => setDialog("qc")}>Enter QC result</button>}
+          {order.stage === "awaiting_payout" && (
+            <Link to="/finance?tab=fleek-payouts" className="badge" style={{ textDecoration: "none" }}>
+              Record payout →
+            </Link>
+          )}
+          {order.stage === "in_transit" && <button onClick={() => setDialog("delivered")}>Mark delivered</button>}
+          {order.stage === "delivered" && (
+            <>
+              {canRefund && <button onClick={() => setDialog("refund")}>Add refund</button>}
+              <button className="secondary" disabled={busy} onClick={handleCloseNow}>
+                {busy ? "Checking..." : "Close now"}
+              </button>
+            </>
+          )}
+          {(order.stage === "accepted" || order.stage === "dispatched") && (
+            <button className="secondary" onClick={() => setDialog("cancel")}>
+              Cancel order…
+            </button>
+          )}
+        </div>
+      )}
+
+      {order.qcResultLines.some((l) => Number(l.rejectedQty) > Number(l.receivedBackQty)) && (
+        <div style={{ marginTop: 8 }}>
+          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>Some rejected pieces haven't been received back yet.</p>
+          {canAct && <button className="secondary" onClick={() => setDialog("returned")}>Receive returned pieces…</button>}
+        </div>
+      )}
+
+      {dialog === "qc" && <FleekQcDialog order={order} busy={busy} onSubmit={(lines) => run(() => api.post(`/sales/orders/${order.id}/fleek/qc`, { lines }))} onClose={() => setDialog(null)} />}
+      {dialog === "delivered" && <FleekDeliveredDialog busy={busy} onSubmit={(deliveredAt) => run(() => api.post(`/sales/orders/${order.id}/fleek/delivered`, { deliveredAt }))} onClose={() => setDialog(null)} />}
+      {dialog === "refund" && <FleekRefundDialog order={order} busy={busy} onSubmit={(body) => run(() => api.post(`/sales/orders/${order.id}/fleek/refund`, body))} onClose={() => setDialog(null)} />}
+      {dialog === "cancel" && <FleekCancelDialog busy={busy} onSubmit={(body) => run(() => api.post(`/sales/orders/${order.id}/fleek/cancel`, body))} onClose={() => setDialog(null)} />}
+      {dialog === "returned" && (
+        <FleekReturnedPiecesDialog
+          order={order}
+          busy={busy}
+          onSubmit={(lines) => run(() => api.post(`/sales/orders/${order.id}/fleek/returned-pieces`, { lines }))}
+          onClose={() => setDialog(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function FleekQcDialog({
+  order,
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  order: OrderDetail;
+  busy: boolean;
+  onSubmit: (lines: { orderLineId: string; keptQty: number }[]) => void;
+  onClose: () => void;
+}) {
+  const dispatched = order.lines.map((line) => ({ line, dispatchedQty: dispatchedQtyForLine(order, line) }));
+  const [choice, setChoice] = useState<"all_approved" | "partly_approved" | "rejected">("all_approved");
+  const [keptByLine, setKeptByLine] = useState<Record<string, string>>(
+    Object.fromEntries(dispatched.map(({ line, dispatchedQty }) => [line.id, String(dispatchedQty)])),
+  );
+
+  function keptQtyFor(lineId: string, dispatchedQty: number): number {
+    if (choice === "all_approved") return dispatchedQty;
+    if (choice === "rejected") return 0;
+    return Math.max(0, Math.min(dispatchedQty, Number(keptByLine[lineId] ?? dispatchedQty)));
+  }
+
+  const revenue = dispatched.reduce((sum, { line, dispatchedQty }) => sum + keptQtyFor(line.id, dispatchedQty) * netUnitPrice(line), 0);
+  const piecesComingBack = dispatched.reduce((sum, { line, dispatchedQty }) => sum + (dispatchedQty - keptQtyFor(line.id, dispatchedQty)), 0);
+  const commission = Number(order.commissionAmountLocked ?? 0);
+
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <h4 style={{ marginTop: 0 }}>QC result</h4>
+      <div className="field" style={{ maxWidth: 260 }}>
+        <select value={choice} onChange={(e) => setChoice(e.target.value as typeof choice)}>
+          <option value="all_approved">All approved</option>
+          <option value="partly_approved">Partly approved</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </div>
+      {choice === "partly_approved" && (
+        <table style={{ marginTop: 8 }}>
+          <thead>
+            <tr>
+              <th>Line</th>
+              <th>Dispatched</th>
+              <th>Kept</th>
+            </tr>
+          </thead>
+          <tbody>
+            {dispatched.map(({ line, dispatchedQty }) => (
+              <tr key={line.id}>
+                <td>{line.product.skuCode}</td>
+                <td>{dispatchedQty}</td>
+                <td>
+                  <input
+                    type="number"
+                    style={{ width: 70 }}
+                    min={0}
+                    max={dispatchedQty}
+                    value={keptByLine[line.id] ?? ""}
+                    onChange={(e) => setKeptByLine((v) => ({ ...v, [line.id]: e.target.value }))}
+                  />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <p style={{ fontSize: 13, marginTop: 8 }}>
+        Revenue £{revenue.toLocaleString()} · Commission £{commission.toLocaleString()} (full order) · {piecesComingBack} piece
+        {piecesComingBack === 1 ? "" : "s"} coming back.
+      </p>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button
+          disabled={busy}
+          onClick={() =>
+            onSubmit(dispatched.map(({ line, dispatchedQty }) => ({ orderLineId: line.id, keptQty: keptQtyFor(line.id, dispatchedQty) })))
+          }
+        >
+          {busy ? "Saving..." : "Save QC result"}
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FleekDeliveredDialog({ busy, onSubmit, onClose }: { busy: boolean; onSubmit: (deliveredAt: string) => void; onClose: () => void }) {
+  const [deliveredAt, setDeliveredAt] = useState(() => new Date().toISOString().slice(0, 10));
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <h4 style={{ marginTop: 0 }}>Mark delivered</h4>
+      <div className="field" style={{ maxWidth: 200 }}>
+        <label>Delivered on</label>
+        <input type="date" value={deliveredAt} onChange={(e) => setDeliveredAt(e.target.value)} />
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button disabled={busy} onClick={() => onSubmit(new Date(deliveredAt).toISOString())}>
+          {busy ? "Saving..." : "Confirm delivered"}
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FleekRefundDialog({
+  order,
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  order: OrderDetail;
+  busy: boolean;
+  onSubmit: (body: { amountGbp: number; stockComingBack: boolean; reason: string; lines?: { orderLineId: string; qty: number }[] }) => void;
+  onClose: () => void;
+}) {
+  const [amountGbp, setAmountGbp] = useState("");
+  const [reason, setReason] = useState("");
+  const [stockComingBack, setStockComingBack] = useState(false);
+  const [qtyByLine, setQtyByLine] = useState<Record<string, string>>({});
+
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <h4 style={{ marginTop: 0 }}>Add refund</h4>
+      <p style={{ fontSize: 12, color: "var(--text-muted)" }}>Deducted from the next Fleek payout — no account to pick.</p>
+      <div className="form-row">
+        <div className="field" style={{ maxWidth: 160 }}>
+          <label>Amount (£)</label>
+          <input type="number" min={0.01} step="0.01" value={amountGbp} onChange={(e) => setAmountGbp(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>Reason</label>
+          <input value={reason} onChange={(e) => setReason(e.target.value)} />
+        </div>
+      </div>
+      <div className="field">
+        <label>
+          <input type="checkbox" checked={stockComingBack} onChange={(e) => setStockComingBack(e.target.checked)} style={{ marginRight: 6 }} />
+          Stock is coming back
+        </label>
+      </div>
+      {stockComingBack && (
+        <table style={{ marginTop: 8 }}>
+          <thead>
+            <tr>
+              <th>Line</th>
+              <th>Qty returning</th>
+            </tr>
+          </thead>
+          <tbody>
+            {order.lines.map((line) => (
+              <tr key={line.id}>
+                <td>{line.product.skuCode}</td>
+                <td>
+                  <input
+                    type="number"
+                    style={{ width: 70 }}
+                    min={0}
+                    value={qtyByLine[line.id] ?? ""}
+                    onChange={(e) => setQtyByLine((v) => ({ ...v, [line.id]: e.target.value }))}
+                  />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button
+          disabled={busy || !amountGbp || !reason}
+          onClick={() =>
+            onSubmit({
+              amountGbp: Number(amountGbp),
+              stockComingBack,
+              reason,
+              lines: stockComingBack
+                ? order.lines
+                    .filter((l) => Number(qtyByLine[l.id]) > 0)
+                    .map((l) => ({ orderLineId: l.id, qty: Number(qtyByLine[l.id]) }))
+                : undefined,
+            })
+          }
+        >
+          {busy ? "Saving..." : "Save refund"}
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FleekCancelDialog({
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  busy: boolean;
+  onSubmit: (body: { reason: string; feeGbp?: number }) => void;
+  onClose: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [feeGbp, setFeeGbp] = useState("");
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <h4 style={{ marginTop: 0 }}>Cancel order</h4>
+      <div className="form-row">
+        <div className="field">
+          <label>Reason</label>
+          <input value={reason} onChange={(e) => setReason(e.target.value)} />
+        </div>
+        <div className="field" style={{ maxWidth: 160 }}>
+          <label>Fleek fee charged (£, optional)</label>
+          <input type="number" min={0} step="0.01" value={feeGbp} onChange={(e) => setFeeGbp(e.target.value)} />
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button disabled={busy || !reason.trim()} onClick={() => onSubmit({ reason, feeGbp: feeGbp ? Number(feeGbp) : undefined })}>
+          {busy ? "Cancelling..." : "Confirm cancel"}
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FleekReturnedPiecesDialog({
+  order,
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  order: OrderDetail;
+  busy: boolean;
+  onSubmit: (lines: { orderLineId: string; qty: number; gradeId: string; binId: string }[]) => void;
+  onClose: () => void;
+}) {
+  const grades = useFetch<Grade[]>("/settings/grades");
+  const bins = useFetch<Bin[]>("/settings/bins");
+  const outstanding = order.qcResultLines
+    .filter((l) => Number(l.rejectedQty) > Number(l.receivedBackQty))
+    .map((l) => ({ ...l, line: order.lines.find((ol) => ol.id === l.orderLineId)!, remaining: Number(l.rejectedQty) - Number(l.receivedBackQty) }));
+  const [qty, setQty] = useState<Record<string, string>>(Object.fromEntries(outstanding.map((o) => [o.orderLineId, String(o.remaining)])));
+  const [gradeId, setGradeId] = useState<Record<string, string>>({});
+  const [binId, setBinId] = useState<Record<string, string>>({});
+
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <h4 style={{ marginTop: 0 }}>Receive returned pieces</h4>
+      <table>
+        <thead>
+          <tr>
+            <th>Line</th>
+            <th>Remaining</th>
+            <th>Qty now</th>
+            <th>Grade</th>
+            <th>Bin</th>
+          </tr>
+        </thead>
+        <tbody>
+          {outstanding.map((o) => (
+            <tr key={o.orderLineId}>
+              <td>{o.line.product.skuCode}</td>
+              <td>{o.remaining}</td>
+              <td>
+                <input
+                  type="number"
+                  style={{ width: 70 }}
+                  min={0}
+                  max={o.remaining}
+                  value={qty[o.orderLineId] ?? ""}
+                  onChange={(e) => setQty((v) => ({ ...v, [o.orderLineId]: e.target.value }))}
+                />
+              </td>
+              <td>
+                <select value={gradeId[o.orderLineId] ?? ""} onChange={(e) => setGradeId((v) => ({ ...v, [o.orderLineId]: e.target.value }))}>
+                  <option value="">Select...</option>
+                  {grades.data?.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.code}
+                    </option>
+                  ))}
+                </select>
+              </td>
+              <td>
+                <select value={binId[o.orderLineId] ?? ""} onChange={(e) => setBinId((v) => ({ ...v, [o.orderLineId]: e.target.value }))}>
+                  <option value="">Select...</option>
+                  {bins.data?.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.code}
+                    </option>
+                  ))}
+                </select>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button
+          disabled={busy || outstanding.some((o) => Number(qty[o.orderLineId]) > 0 && (!gradeId[o.orderLineId] || !binId[o.orderLineId]))}
+          onClick={() =>
+            onSubmit(
+              outstanding
+                .filter((o) => Number(qty[o.orderLineId]) > 0)
+                .map((o) => ({ orderLineId: o.orderLineId, qty: Number(qty[o.orderLineId]), gradeId: gradeId[o.orderLineId], binId: binId[o.orderLineId] })),
+            )
+          }
+        >
+          {busy ? "Saving..." : "Receive"}
+        </button>
+        <button type="button" className="secondary" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
     </div>
   );
 }
