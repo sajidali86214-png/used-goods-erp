@@ -9,6 +9,7 @@ import {
   acceptFleekOrder,
   dispatchFleekOrder,
   recordQcResult,
+  receiveReturnedPieces,
   recordFleekPayout,
   cancelFleekOrder,
   markDelivered,
@@ -31,7 +32,7 @@ async function fleekChannel(refundWindowDays = 30) {
   });
 }
 
-async function setupAcceptedOrder(params: { quantity: number; unitPrice: number; rate: number }) {
+async function setupAcceptedOrder(params: { quantity: number; unitPrice: number; rate: number; bundleType?: "custom" | "direct" }) {
   const { bin, currency: pkr, gradeByCode, user, customer } = await seedSalesReferenceData();
   const channel = await fleekChannel();
   const gbp = await gbpCurrency();
@@ -46,6 +47,7 @@ async function setupAcceptedOrder(params: { quantity: number; unitPrice: number;
     customerId: customer.id,
     currencyId: gbp.id,
     exchangeRateSnapshotId: rate.id,
+    bundleType: params.bundleType,
     actorUserId: user.id,
     actorHasPriceOverride: false,
     lines: [{ productId: product.id, quantity: params.quantity, unitPrice: params.unitPrice }],
@@ -160,5 +162,130 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
     expect(closedOrder.stage).toBe("closed");
     const openOrder = await prisma.salesOrder.findUniqueOrThrow({ where: { id: withRefund.order.id } });
     expect(openOrder.stage).toBe("delivered");
+  });
+
+  it("cancelling an order still at 'accepted' releases its reservation back to saleable stock, with no commission posted", async () => {
+    const { order, user, product } = await setupAcceptedOrder({ quantity: 4, unitPrice: 20, rate: 375 });
+
+    const commissionAccount = await prisma.account.findFirstOrThrow({ where: { code: "MARKETPLACE_COMMISSION" } });
+    const commissionBefore = await getAccountBalance(commissionAccount.id);
+
+    const cancelled = await cancelFleekOrder(order.id, { reason: "customer changed their mind" }, user.id);
+    expect(cancelled.stage).toBe("cancelled");
+    expect((await getAccountBalance(commissionAccount.id)).minus(commissionBefore).toNumber()).toBe(0);
+
+    const saleableStates = await prisma.stockState.findMany({ where: { productId: product.id, state: "saleable" } });
+    expect(saleableStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(4);
+    const reservations = await prisma.reservation.findMany({ where: { orderLine: { orderId: order.id } } });
+    expect(reservations.every((r) => r.status === "released")).toBe(true);
+  });
+
+  it("receiving rejected pieces back in two separate batches still accounts for all of them, with saleable stock value unchanged", async () => {
+    // Two distinct stock receipts -> two distinct cost layers, so a full QC
+    // rejection moves two separate batches into returning_from_fleek, and
+    // they must be received back one batch at a time (the same mechanism
+    // Part E's worked example uses for a single batch).
+    const { bin, currency: pkr, gradeByCode, user, customer } = await seedSalesReferenceData();
+    const channel = await fleekChannel();
+    const gbp = await gbpCurrency();
+    const gradeA = gradeByCode.get("A")!;
+    const rate = await lockExchangeRate({ fromCurrencyId: gbp.id, toCurrencyId: pkr.id, rate: 375, source: "test" });
+    const product = (await seedSalesReferenceData()).product;
+    await receiveSaleable({ productId: product.id, binId: bin.id, currencyId: pkr.id, gradeId: gradeA.id, unitPrice: 100, quantity: 2, actorUserId: user.id });
+    await receiveSaleable({ productId: product.id, binId: bin.id, currencyId: pkr.id, gradeId: gradeA.id, unitPrice: 90, quantity: 3, actorUserId: user.id });
+
+    const order = await createDraftOrder({
+      channelId: channel.id,
+      customerId: customer.id,
+      currencyId: gbp.id,
+      exchangeRateSnapshotId: rate.id,
+      actorUserId: user.id,
+      actorHasPriceOverride: false,
+      lines: [{ productId: product.id, quantity: 5, unitPrice: 20 }],
+    });
+    await confirmOrder(order.id);
+    await acceptFleekOrder(order.id, user.id);
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 0 }], user.id); // full rejection -> both cost layers moved to returning
+
+    // Received back one whole cost-layer batch at a time, in the same
+    // oldest-batch-first order receiveReturnedPieces itself drains by.
+    const returningBefore = await prisma.stockState.findMany({
+      where: { productId: product.id, state: "returning_from_fleek", onHandQty: { gt: 0 } },
+      include: { costLayer: true },
+      orderBy: { costLayer: { createdAt: "asc" } },
+    });
+    expect(returningBefore.length).toBe(2); // two separate batches, one per cost layer
+
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[0]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[1]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
+
+    const returningAfter = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
+    expect(returningAfter.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(0);
+    const saleableStates = await prisma.stockState.findMany({ where: { productId: product.id, state: "saleable", gradeId: gradeA.id } });
+    expect(saleableStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(5); // all 5 rejected pieces, now back as saleable
+
+    // A third attempt to receive more than what's left outstanding is rejected.
+    await expect(
+      receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: 1, gradeId: gradeA.id, binId: bin.id }], user.id),
+    ).rejects.toThrow(/still outstanding/);
+  });
+
+  it("a direct bundle never posts shipping — recordFleekPayout rejects a shipping line against one", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 2, unitPrice: 20, rate: 375, bundleType: "direct" });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 2 }], user.id);
+
+    const gbp = await gbpCurrency();
+    const receivingAccount = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+    const shippingExpense = await prisma.account.findFirstOrThrow({ where: { code: "SHIPPING_EXPENSE" } });
+    const shippingBefore = await getAccountBalance(shippingExpense.id);
+
+    await expect(
+      recordFleekPayout(
+        {
+          payoutDate: new Date(),
+          amountGbp: 38,
+          receivingAccountId: receivingAccount.id,
+          lines: [
+            { orderId: order.id, type: "order_settlement", amountGbp: 40 },
+            { orderId: order.id, type: "shipping", amountGbp: -2 },
+          ],
+        },
+        user.id,
+      ),
+    ).rejects.toThrow(/direct bundle/);
+
+    expect((await getAccountBalance(shippingExpense.id)).minus(shippingBefore).toNumber()).toBe(0);
+    const unchanged = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(unchanged.stage).toBe("awaiting_payout"); // the whole payout call rolled back, settlement line included
+  });
+
+  it("an order booked at one rate and paid out at a different rate posts the gap to FX_GAIN_LOSS, and the PKR ledger stays balanced", async () => {
+    const { order, user, gbp, pkr } = await setupAcceptedOrder({ quantity: 2, unitPrice: 20, rate: 350 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 2 }], user.id); // kept value £40, booked at 350 = 14,000 PKR
+
+    const receivingAccount = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+    await lockExchangeRate({ fromCurrencyId: gbp.id, toCurrencyId: pkr.id, rate: 355, source: "test-payout-rate" });
+
+    const fxGainLoss = await prisma.account.findFirstOrThrow({ where: { code: "FX_GAIN_LOSS" } });
+    const fxBefore = await getAccountBalance(fxGainLoss.id);
+
+    await recordFleekPayout(
+      { payoutDate: new Date(), amountGbp: 40, receivingAccountId: receivingAccount.id, lines: [{ orderId: order.id, type: "order_settlement", amountGbp: 40 }] },
+      user.id,
+    );
+
+    // Cash in at 355 (14,200 PKR) vs. booked at 350 (14,000 PKR) — a 200 PKR gain, credited to FX_GAIN_LOSS.
+    expect((await getAccountBalance(fxGainLoss.id)).minus(fxBefore).toNumber()).toBe(-200);
+
+    const ledgerEntries = await prisma.ledgerEntry.findMany({ where: { relatedDocumentType: "FleekPayout" } });
+    const debits = ledgerEntries.filter((e) => e.direction === "debit").reduce((sum, e) => sum + e.amount.toNumber(), 0);
+    const credits = ledgerEntries.filter((e) => e.direction === "credit").reduce((sum, e) => sum + e.amount.toNumber(), 0);
+    expect(debits).toBe(credits);
   });
 });

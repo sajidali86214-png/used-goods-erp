@@ -525,6 +525,9 @@ export async function recordFleekPayout(
         if (lineAmountGbp.greaterThanOrEqualTo(0)) throw new Error("shipping amount must be negative (it's a deduction)");
         const magnitude = lineAmountGbp.negated();
         const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: line.orderId } });
+        if (order.bundleType === "direct") {
+          throw new Error(`Order ${order.orderNumber} is a direct bundle — the customer pays Fleek directly, so no shipping line can be posted against it`);
+        }
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
         const shippingPkr = magnitude.times(rate);
         bookedTotalPkr = bookedTotalPkr.minus(shippingPkr);
