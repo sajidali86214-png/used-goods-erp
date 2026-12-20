@@ -645,6 +645,16 @@ export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decim
   if (!alreadyCancelledFromQcRejection && order.stage !== "accepted" && order.stage !== "dispatched") {
     throw new Error(`Order ${order.orderNumber} cannot be cancelled from stage "${order.stage}"`);
   }
+  if (alreadyCancelledFromQcRejection) {
+    // Unlike the accepted/dispatched paths, nothing about the order's state
+    // changes here to block a repeat call — the stage was already
+    // "cancelled" before this ran and stays that way. Without this check, a
+    // second fee-only call would post the cancellation fee a second time.
+    const alreadyFeeCharged = await prisma.auditEvent.findFirst({ where: { action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId } });
+    if (alreadyFeeCharged) {
+      throw new Error(`Order ${order.orderNumber} was already cancelled (and its fee, if any, already charged)`);
+    }
+  }
 
   if (order.stage === "accepted") {
     for (const line of order.lines) {

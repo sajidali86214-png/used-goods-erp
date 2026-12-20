@@ -76,6 +76,24 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
     expect(returningStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(5);
   });
 
+  it("charging a cancellation fee after a full QC rejection can't be done twice", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 2, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 0 }], user.id); // full rejection -> already "cancelled"
+
+    const marketplaceFees = await prisma.account.findFirstOrThrow({ where: { code: "MARKETPLACE_FEES" } });
+    const feesBefore = await getAccountBalance(marketplaceFees.id);
+
+    await cancelFleekOrder(order.id, { feeGbp: 3, reason: "fleek charged a fee for the full rejection" }, user.id);
+    expect((await getAccountBalance(marketplaceFees.id)).minus(feesBefore).toNumber()).toBe(3 * 375);
+
+    await expect(
+      cancelFleekOrder(order.id, { feeGbp: 3, reason: "retry" }, user.id),
+    ).rejects.toThrow(/already cancelled/);
+    expect((await getAccountBalance(marketplaceFees.id)).minus(feesBefore).toNumber()).toBe(3 * 375); // unchanged — not charged twice
+  });
+
   it("cancelling a dispatched order moves the dispatched pieces to returning, posts the fee, and never posts commission", async () => {
     const { order, user, product } = await setupAcceptedOrder({ quantity: 4, unitPrice: 20, rate: 375 });
     await dispatchFleekOrder(order.id, user.id);

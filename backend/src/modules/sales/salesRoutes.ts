@@ -343,7 +343,16 @@ export async function salesRoutes(app: FastifyInstance) {
     "/sales/orders/stage-counts",
     { preHandler: requirePermission("order.create") },
     async () => {
-      const orders = await prisma.salesOrder.findMany({ include: { lines: true } });
+      // classifyOrders re-derives status per non-Fleek order (a query per
+      // line, plus more), so running it over every order ever placed makes
+      // this tab bar slower every month. Bounding to recent orders keeps it
+      // fast; a tab's count can then miss an order older than this window,
+      // which only matters for a long-settled (closed/cancelled/delivered)
+      // order nobody is tracking by tab count anymore — the orders list
+      // itself (GET /sales/orders) has no such limit.
+      const threeYearsAgo = new Date();
+      threeYearsAgo.setFullYear(threeYearsAgo.getFullYear() - 3);
+      const orders = await prisma.salesOrder.findMany({ where: { createdAt: { gte: threeYearsAgo } }, include: { lines: true } });
       const classified = await classifyOrders(orders);
 
       const tabs: (OrderTab | "refunds" | "needs_attention")[] = [
