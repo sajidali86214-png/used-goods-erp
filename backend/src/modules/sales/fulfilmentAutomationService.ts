@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal, sumDecimal } from "../../lib/money.js";
 import { suggestAllocation, reserveStock } from "./reservationService.js";
@@ -33,8 +34,10 @@ export async function autoFulfilAndDispatchOrder(
   orderId: string,
   actorUserId: string,
   options?: { skipLedgerPosting?: boolean }, // Fleek orders post revenue at QC, not at dispatch (docs/06-fleek-order-flow.md Part C2) — same pick/dispatch, just no postSaleDispatch call
+  outerTx?: Prisma.TransactionClient,
 ) {
-  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
+  const db: Prisma.TransactionClient = outerTx ? outerTx : (prisma as unknown as Prisma.TransactionClient);
+  const order = await db.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
 
   const fulfilled: { lineId: string; quantity: string }[] = [];
   const skipped: { lineId: string; reason: string }[] = [];
@@ -44,29 +47,38 @@ export async function autoFulfilAndDispatchOrder(
     quantity: Decimal,
     allowedGradeIds: string[] | undefined,
   ): Promise<Decimal> {
-    const { candidates } = await suggestAllocation({ productId: line.productId, quantity, allowedGradeIds });
+    const { candidates } = await suggestAllocation({ productId: line.productId, quantity, allowedGradeIds }, outerTx);
     let dispatched = new Decimal(0);
     for (const candidate of candidates) {
-      const reservation = await reserveStock({
-        orderLineId: line.id,
-        costLayerId: candidate.costLayerId,
-        gradeId: candidate.gradeId,
-        binId: candidate.binId,
-        quantity: candidate.quantity,
-      });
-      const pick = await pickFromReservation({
-        orderLineId: line.id,
-        costLayerId: candidate.costLayerId,
-        gradeId: candidate.gradeId,
-        binId: candidate.binId,
-        quantity: candidate.quantity,
-        pickerUserId: actorUserId,
-      });
-      const { shipmentLine } = await dispatchPickAllocation({
-        pickAllocationId: pick.id,
-        quantity: candidate.quantity,
-        actorUserId,
-      });
+      const reservation = await reserveStock(
+        {
+          orderLineId: line.id,
+          costLayerId: candidate.costLayerId,
+          gradeId: candidate.gradeId,
+          binId: candidate.binId,
+          quantity: candidate.quantity,
+        },
+        outerTx,
+      );
+      const pick = await pickFromReservation(
+        {
+          orderLineId: line.id,
+          costLayerId: candidate.costLayerId,
+          gradeId: candidate.gradeId,
+          binId: candidate.binId,
+          quantity: candidate.quantity,
+          pickerUserId: actorUserId,
+        },
+        outerTx,
+      );
+      const { shipmentLine } = await dispatchPickAllocation(
+        {
+          pickAllocationId: pick.id,
+          quantity: candidate.quantity,
+          actorUserId,
+        },
+        outerTx,
+      );
       if (!options?.skipLedgerPosting) {
         await postSaleDispatch(shipmentLine.id, actorUserId);
       }
@@ -77,7 +89,7 @@ export async function autoFulfilAndDispatchOrder(
   }
 
   for (const line of order.lines) {
-    const existingPicks = await prisma.pickAllocation.findMany({ where: { orderLineId: line.id } });
+    const existingPicks = await db.pickAllocation.findMany({ where: { orderLineId: line.id } });
 
     if (line.gradeRequirementType === "exact_composition" && line.exactGradeQuantities) {
       const required = line.exactGradeQuantities as Record<string, string | number>;
@@ -109,7 +121,7 @@ export async function autoFulfilAndDispatchOrder(
     const remaining = line.quantity.minus(alreadyPicked);
     if (remaining.lessThanOrEqualTo(0)) continue;
 
-    const { fulfilledQty } = await suggestAllocation({ productId: line.productId, quantity: remaining, allowedGradeIds });
+    const { fulfilledQty } = await suggestAllocation({ productId: line.productId, quantity: remaining, allowedGradeIds }, outerTx);
     if (fulfilledQty.lessThanOrEqualTo(0)) {
       skipped.push({ lineId: line.id, reason: "no saleable stock available" });
       continue;

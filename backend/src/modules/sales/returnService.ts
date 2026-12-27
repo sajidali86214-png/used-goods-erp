@@ -1,9 +1,14 @@
+import type { Prisma } from "@prisma/client";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertEqual, assertNonNegative, sumDecimal } from "../../lib/money.js";
 import { prisma } from "../../lib/prisma.js";
 
-export async function createReturnRequest(params: { orderId: string; requestedByUserId: string }) {
-  return prisma.returnRequest.create({
+export async function createReturnRequest(
+  params: { orderId: string; requestedByUserId: string },
+  tx?: Prisma.TransactionClient,
+) {
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
+  return db.returnRequest.create({
     data: {
       orderId: params.orderId,
       requestedByUserId: params.requestedByUserId,
@@ -18,14 +23,18 @@ export async function createReturnRequest(params: { orderId: string; requestedBy
  * effect; it only exists so `getReturnRequestLineProgress` can show what's
  * still outstanding against it.
  */
-export async function createReturnRequestLine(params: {
-  returnRequestId: string;
-  orderLineId: string;
-  requestedQuantity: Decimal | number;
-  reason: string;
-  notes?: string;
-}) {
-  return prisma.returnRequestLine.create({
+export async function createReturnRequestLine(
+  params: {
+    returnRequestId: string;
+    orderLineId: string;
+    requestedQuantity: Decimal | number;
+    reason: string;
+    notes?: string;
+  },
+  tx?: Prisma.TransactionClient,
+) {
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
+  return db.returnRequestLine.create({
     data: {
       returnRequestId: params.returnRequestId,
       orderLineId: params.orderLineId,

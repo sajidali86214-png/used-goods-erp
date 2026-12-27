@@ -145,9 +145,13 @@ interface GradeTransferInput {
  * Splits a cost layer's remaining quantity across one or more grade/bin
  * destinations at the SAME unit cost. Acceptance test #1: quantity and total
  * cost are conserved; grading alone never changes unit cost.
+ *
+ * Pass `tx` to run inside a caller's own transaction (docs/07-fleek-flow-
+ * fixes.md Fix 2) instead of opening a separate one of its own — omit it for
+ * a standalone call, which keeps today's self-contained behavior.
  */
-export async function gradeTransfer(input: GradeTransferInput) {
-  return runSerializable(async (tx) => {
+export async function gradeTransfer(input: GradeTransferInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const source = await tx.costLayer.findUniqueOrThrow({
       where: { id: input.sourceCostLayerId },
       include: { lot: true },
@@ -259,7 +263,8 @@ export async function gradeTransfer(input: GradeTransferInput) {
     }
 
     return { source: { id: source.id, quantityRemaining: remainingAfter }, created };
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 interface ReceiveDispatchedStockBackInput {
@@ -283,8 +288,11 @@ interface ReceiveDispatchedStockBackInput {
  * returnService.ts's receiveReturnLine, minus the ReturnRequest/claim
  * bookkeeping that doesn't apply here.
  */
-export async function receiveDispatchedStockBack(input: ReceiveDispatchedStockBackInput) {
-  return runSerializable(async (tx) => {
+export async function receiveDispatchedStockBack(
+  input: ReceiveDispatchedStockBackInput,
+  outerTx?: Prisma.TransactionClient,
+) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
     const costLayer = await tx.costLayer.findUniqueOrThrow({
       where: { id: input.costLayerId },
@@ -321,7 +329,8 @@ export async function receiveDispatchedStockBack(input: ReceiveDispatchedStockBa
     });
 
     return { costLayerId: costLayer.id, gradeId: costLayer.gradeId, binId: costLayer.binId };
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 interface WriteOffInput {

@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
 import { prisma } from "../../lib/prisma.js";
@@ -17,8 +18,8 @@ interface DispatchInput {
  * Partial dispatch is tracked per PickAllocation so "remaining to dispatch"
  * stays correct across multiple shipments (acceptance test #9).
  */
-export async function dispatchPickAllocation(input: DispatchInput) {
-  return runSerializable(async (tx) => {
+export async function dispatchPickAllocation(input: DispatchInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
 
     const pick = await tx.pickAllocation.findUniqueOrThrow({
@@ -106,7 +107,8 @@ export async function dispatchPickAllocation(input: DispatchInput) {
     });
 
     return { shipment, shipmentLine };
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 /** Total dispatched quantity for an order line, across all shipments. */

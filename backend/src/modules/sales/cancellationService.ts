@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
@@ -23,8 +24,8 @@ interface CancelInput {
  * is still only reserved (never picked) and whichever part was picked but
  * not yet dispatched — acceptance test #9.
  */
-export async function cancelReservedOrPickedQuantity(input: CancelInput) {
-  return runSerializable(async (tx) => {
+export async function cancelReservedOrPickedQuantity(input: CancelInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
 
     const reservation = await tx.reservation.findUniqueOrThrow({
@@ -166,7 +167,8 @@ export async function cancelReservedOrPickedQuantity(input: CancelInput) {
     });
 
     return { cancellation, fromPicked, fromReservedUnpicked };
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 interface CancelOrderInput {

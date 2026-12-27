@@ -14,6 +14,7 @@
  * already-dispatched pieces back (a QC rejection, or a cancellation after
  * dispatch) needs its own reversal, which both C3 and C6 share.
  */
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, sumDecimal, assertEqual } from "../../lib/money.js";
@@ -29,9 +30,10 @@ import { computeOrderCostSummary, netUnitPriceAfterDiscount } from "./salesOrder
 
 type FleekStage = "accepted" | "dispatched" | "awaiting_payout" | "in_transit" | "delivered" | "closed" | "cancelled";
 
-async function loadFleekOrder(orderId: string) {
-  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
-  const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
+async function loadFleekOrder(orderId: string, outerTx?: Prisma.TransactionClient) {
+  const tx: Prisma.TransactionClient = outerTx ? outerTx : (prisma as unknown as Prisma.TransactionClient);
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
+  const channel = await tx.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
   if (channel.flowType !== "fleek") {
     throw new Error(`Order ${order.orderNumber}'s channel is not a Fleek channel`);
   }
@@ -146,24 +148,30 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
  * Reservation/Pick rows rather than reusing Accept's.
  */
 export async function dispatchFleekOrder(orderId: string, actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "accepted");
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
 
-  for (const line of order.lines) {
-    const reservations = await prisma.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
-    for (const reservation of reservations) {
-      await releaseReservation(reservation.id);
+    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "accepted" }, data: { stage: "dispatched" } });
+    if (moved.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "accepted" — refresh the page`);
     }
-  }
 
-  const { fulfilled, skipped } = await autoFulfilAndDispatchOrder(orderId, actorUserId, { skipLedgerPosting: true });
+    for (const line of order.lines) {
+      const reservations = await tx.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
+      for (const reservation of reservations) {
+        await releaseReservation(reservation.id, tx);
+      }
+    }
 
-  const updated = await prisma.salesOrder.update({ where: { id: orderId }, data: { stage: "dispatched" } });
-  await prisma.auditEvent.create({
-    data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped } },
+    const { fulfilled, skipped } = await autoFulfilAndDispatchOrder(orderId, actorUserId, { skipLedgerPosting: true }, tx);
+
+    await tx.auditEvent.create({
+      data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped } },
+    });
+
+    const updated = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
+    return { order: updated, fulfilled, skipped };
   });
-
-  return { order: updated, fulfilled, skipped };
 }
 
 interface QcResultLineInput {
@@ -185,80 +193,87 @@ interface QcResultLineInput {
  *   Dr COGS / Cr INVENTORY — cost of kept pieces only.
  */
 export async function recordQcResult(orderId: string, lines: QcResultLineInput[], actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "dispatched");
-
-  const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
-
-  let totalKeptValueNative = new Decimal(0);
-  let totalCogsPkr = new Decimal(0);
-  let totalKeptQty = new Decimal(0);
-  let totalRejectedQty = new Decimal(0);
-  const qcResultLinesData: { orderLineId: string; dispatchedQty: Decimal; keptQty: Decimal; rejectedQty: Decimal }[] = [];
-  const rejectionMoves: { costLayerId: string; qty: Decimal }[] = [];
-
-  for (const input of lines) {
-    const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
-    const dispatchedQty = await totalDispatchedForLine(input.orderLineId);
-    const keptQty = new Decimal(input.keptQty);
-    if (keptQty.lessThan(0) || keptQty.greaterThan(dispatchedQty)) {
-      throw new Error(`Line ${input.orderLineId}: keptQty must be between 0 and the dispatched quantity (${dispatchedQty.toString()})`);
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
+    const guard = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "dispatched" }, data: { stage: "dispatched" } });
+    if (guard.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "dispatched" — refresh the page`);
     }
-    const rejectedQty = dispatchedQty.minus(keptQty);
 
-    const netUnitPrice = netUnitPriceAfterDiscount(
-      orderLine.unitPrice ?? new Decimal(0),
-      orderLine.quantity,
-      orderLine.discountType,
-      orderLine.discountValue,
-    );
-    totalKeptValueNative = totalKeptValueNative.plus(keptQty.times(netUnitPrice));
+    const pkr = await tx.currency.findUniqueOrThrow({ where: { code: "PKR" } });
 
-    const shipmentLines = await prisma.shipmentLine.findMany({
-      where: { orderLineId: input.orderLineId },
-      include: { pickAllocation: { include: { costLayer: true } }, shipment: true },
-      orderBy: { shipment: { createdAt: "desc" } }, // last-dispatched first
-    });
+    let totalKeptValueNative = new Decimal(0);
+    let totalCogsPkr = new Decimal(0);
+    let totalKeptQty = new Decimal(0);
+    let totalRejectedQty = new Decimal(0);
+    const qcResultLinesData: { orderLineId: string; dispatchedQty: Decimal; keptQty: Decimal; rejectedQty: Decimal }[] = [];
+    const rejectionMoves: { costLayerId: string; qty: Decimal }[] = [];
 
-    let remainingToReject = rejectedQty;
-    for (const sl of shipmentLines) {
-      if (!sl.pickAllocation) continue;
-      const rejectFromThis = Decimal.min(sl.quantity, remainingToReject);
-      const keepFromThis = sl.quantity.minus(rejectFromThis);
-      if (keepFromThis.greaterThan(0)) {
-        totalCogsPkr = totalCogsPkr.plus(keepFromThis.times(sl.pickAllocation.costLayer.unitCost));
+    for (const input of lines) {
+      const orderLine = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
+      const dispatchedQty = await totalDispatchedForLine(input.orderLineId);
+      const keptQty = new Decimal(input.keptQty);
+      if (keptQty.lessThan(0) || keptQty.greaterThan(dispatchedQty)) {
+        throw new Error(`Line ${input.orderLineId}: keptQty must be between 0 and the dispatched quantity (${dispatchedQty.toString()})`);
       }
-      if (rejectFromThis.greaterThan(0)) {
-        rejectionMoves.push({ costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
-        remainingToReject = remainingToReject.minus(rejectFromThis);
+      const rejectedQty = dispatchedQty.minus(keptQty);
+
+      const netUnitPrice = netUnitPriceAfterDiscount(
+        orderLine.unitPrice ?? new Decimal(0),
+        orderLine.quantity,
+        orderLine.discountType,
+        orderLine.discountValue,
+      );
+      totalKeptValueNative = totalKeptValueNative.plus(keptQty.times(netUnitPrice));
+
+      const shipmentLines = await tx.shipmentLine.findMany({
+        where: { orderLineId: input.orderLineId },
+        include: { pickAllocation: { include: { costLayer: true } }, shipment: true },
+        orderBy: { shipment: { createdAt: "desc" } }, // last-dispatched first
+      });
+
+      let remainingToReject = rejectedQty;
+      for (const sl of shipmentLines) {
+        if (!sl.pickAllocation) continue;
+        const rejectFromThis = Decimal.min(sl.quantity, remainingToReject);
+        const keepFromThis = sl.quantity.minus(rejectFromThis);
+        if (keepFromThis.greaterThan(0)) {
+          totalCogsPkr = totalCogsPkr.plus(keepFromThis.times(sl.pickAllocation.costLayer.unitCost));
+        }
+        if (rejectFromThis.greaterThan(0)) {
+          rejectionMoves.push({ costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
+          remainingToReject = remainingToReject.minus(rejectFromThis);
+        }
       }
+      assertEqual(remainingToReject, new Decimal(0), `Line ${input.orderLineId}: could not find ${rejectedQty.toString()} dispatched pieces to reject`);
+
+      qcResultLinesData.push({ orderLineId: input.orderLineId, dispatchedQty, keptQty, rejectedQty });
+      totalKeptQty = totalKeptQty.plus(keptQty);
+      totalRejectedQty = totalRejectedQty.plus(rejectedQty);
     }
-    assertEqual(remainingToReject, new Decimal(0), `Line ${input.orderLineId}: could not find ${rejectedQty.toString()} dispatched pieces to reject`);
 
-    qcResultLinesData.push({ orderLineId: input.orderLineId, dispatchedQty, keptQty, rejectedQty });
-    totalKeptQty = totalKeptQty.plus(keptQty);
-    totalRejectedQty = totalRejectedQty.plus(rejectedQty);
-  }
+    const qcResult = totalRejectedQty.isZero() ? "all_approved" : totalKeptQty.isZero() ? "rejected" : "partly_approved";
 
-  const qcResult = totalRejectedQty.isZero() ? "all_approved" : totalKeptQty.isZero() ? "rejected" : "partly_approved";
+    // Everything from here on shares this one transaction (docs/07-fleek-
+    // flow-fixes.md Fix 2) — a failure anywhere below rolls back the stock
+    // moves, the QC line records and the ledger posting together.
+    for (const move of rejectionMoves) {
+      await receiveDispatchedStockBack(
+        {
+          costLayerId: move.costLayerId,
+          quantity: move.qty,
+          destinationState: "returning_from_fleek",
+          actorUserId,
+          relatedDocumentType: "SalesOrder",
+          relatedDocumentId: orderId,
+        },
+        tx,
+      );
+    }
 
-  // Move rejected pieces onto the books before any ledger posting, so a
-  // failure here rolls back the whole QC result rather than half-posting.
-  for (const move of rejectionMoves) {
-    await receiveDispatchedStockBack({
-      costLayerId: move.costLayerId,
-      quantity: move.qty,
-      destinationState: "returning_from_fleek",
-      actorUserId,
-      relatedDocumentType: "SalesOrder",
-      relatedDocumentId: orderId,
-    });
-  }
+    await tx.qcResultLine.createMany({ data: qcResultLinesData.map((l) => ({ ...l, orderId })) });
 
-  await prisma.qcResultLine.createMany({ data: qcResultLinesData.map((l) => ({ ...l, orderId })) });
-
-  if (qcResult !== "rejected") {
-    await runSerializable(async (tx) => {
+    if (qcResult !== "rejected") {
       const rate = await resolveOrderPkrRate(tx, order, pkr.id);
       const keptValuePkr = totalKeptValueNative.times(rate);
 
@@ -319,26 +334,26 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
       }
 
       await postBalancedWithin(tx, { relatedDocumentType: "SalesOrderQc", relatedDocumentId: orderId, actorUserId, entries });
+    }
+
+    const newStage: FleekStage = qcResult === "rejected" ? "cancelled" : "awaiting_payout";
+    const updated = await tx.salesOrder.update({
+      where: { id: orderId },
+      data: { stage: newStage, qcResult, qcAt: new Date() },
     });
-  }
 
-  const newStage: FleekStage = qcResult === "rejected" ? "cancelled" : "awaiting_payout";
-  const updated = await prisma.salesOrder.update({
-    where: { id: orderId },
-    data: { stage: newStage, qcResult, qcAt: new Date() },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_qc_result",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        afterJson: { qcResult, totalKeptQty: totalKeptQty.toString(), totalRejectedQty: totalRejectedQty.toString() },
+      },
+    });
+
+    return { order: updated, qcResult, totalKeptQty, totalRejectedQty };
   });
-
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_qc_result",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      afterJson: { qcResult, totalKeptQty: totalKeptQty.toString(), totalRejectedQty: totalRejectedQty.toString() },
-    },
-  });
-
-  return { order: updated, qcResult, totalKeptQty, totalRejectedQty };
 }
 
 interface ReceiveReturnedPiecesInput {
@@ -360,65 +375,70 @@ interface ReceiveReturnedPiecesInput {
  * parts" means in practice.
  */
 export async function receiveReturnedPieces(orderId: string, lines: ReceiveReturnedPiecesInput[], actorUserId: string) {
-  const results = [];
-  for (const input of lines) {
-    const qty = new Decimal(input.qty);
-    const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
-    const qcLine = await prisma.qcResultLine.findFirstOrThrow({ where: { orderId, orderLineId: input.orderLineId } });
-    const stillOutstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
-    if (qty.greaterThan(stillOutstanding)) {
-      throw new Error(`Only ${stillOutstanding.toString()} of this line's rejected pieces are still outstanding`);
-    }
+  return runSerializable(async (tx) => {
+    const results = [];
+    for (const input of lines) {
+      const qty = new Decimal(input.qty);
+      const orderLine = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
+      const qcLine = await tx.qcResultLine.findFirstOrThrow({ where: { orderId, orderLineId: input.orderLineId } });
+      const stillOutstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
+      if (qty.greaterThan(stillOutstanding)) {
+        throw new Error(`Only ${stillOutstanding.toString()} of this line's rejected pieces are still outstanding`);
+      }
 
-    const returningStates = await prisma.stockState.findMany({
-      where: { productId: orderLine.productId, state: "returning_from_fleek" },
-      include: { costLayer: true },
-      orderBy: { costLayer: { createdAt: "asc" } },
-    });
-
-    let remaining = qty;
-    const toDrain: typeof returningStates = [];
-    for (const state of returningStates) {
-      if (remaining.lessThanOrEqualTo(0)) break;
-      if (state.onHandQty.lessThanOrEqualTo(0)) continue;
-      toDrain.push(state);
-      remaining = remaining.minus(state.onHandQty);
-    }
-    if (!remaining.isZero()) {
-      const available = sumDecimal(toDrain.map((s) => s.onHandQty));
-      throw new Error(
-        `Cannot receive exactly ${qty.toString()} pieces — "returning from Fleek" stock exists in whole batches that don't add up to that amount. ${available.toString()} is available by receiving the full batches found so far.`,
-      );
-    }
-
-    for (const state of toDrain) {
-      await gradeTransfer({
-        sourceCostLayerId: state.costLayerId,
-        splits: [{ gradeId: input.gradeId, binId: input.binId, quantity: state.onHandQty }],
-        actorUserId,
-        sourceState: "returning_from_fleek",
-        destinationState: "saleable",
+      const returningStates = await tx.stockState.findMany({
+        where: { productId: orderLine.productId, state: "returning_from_fleek" },
+        include: { costLayer: true },
+        orderBy: { costLayer: { createdAt: "asc" } },
       });
+
+      let remaining = qty;
+      const toDrain: typeof returningStates = [];
+      for (const state of returningStates) {
+        if (remaining.lessThanOrEqualTo(0)) break;
+        if (state.onHandQty.lessThanOrEqualTo(0)) continue;
+        toDrain.push(state);
+        remaining = remaining.minus(state.onHandQty);
+      }
+      if (!remaining.isZero()) {
+        const available = sumDecimal(toDrain.map((s) => s.onHandQty));
+        throw new Error(
+          `Cannot receive exactly ${qty.toString()} pieces — "returning from Fleek" stock exists in whole batches that don't add up to that amount. ${available.toString()} is available by receiving the full batches found so far.`,
+        );
+      }
+
+      for (const state of toDrain) {
+        await gradeTransfer(
+          {
+            sourceCostLayerId: state.costLayerId,
+            splits: [{ gradeId: input.gradeId, binId: input.binId, quantity: state.onHandQty }],
+            actorUserId,
+            sourceState: "returning_from_fleek",
+            destinationState: "saleable",
+          },
+          tx,
+        );
+      }
+
+      const updatedQcLine = await tx.qcResultLine.update({
+        where: { id: qcLine.id },
+        data: { receivedBackQty: qcLine.receivedBackQty.plus(qty) },
+      });
+      results.push(updatedQcLine);
     }
 
-    const updatedQcLine = await prisma.qcResultLine.update({
-      where: { id: qcLine.id },
-      data: { receivedBackQty: qcLine.receivedBackQty.plus(qty) },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_receive_returned_pieces",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        afterJson: { lines: lines.map((l) => ({ orderLineId: l.orderLineId, qty: new Decimal(l.qty).toString() })) },
+      },
     });
-    results.push(updatedQcLine);
-  }
 
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_receive_returned_pieces",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      afterJson: { lines: lines.map((l) => ({ orderLineId: l.orderLineId, qty: new Decimal(l.qty).toString() })) },
-    },
+    return results;
   });
-
-  return results;
 }
 
 interface FleekPayoutLineInput {
@@ -639,51 +659,69 @@ export async function recordFleekPayout(
  * commission.
  */
 export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decimal | number; reason: string }, actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
 
-  const alreadyCancelledFromQcRejection = order.stage === "cancelled" && order.qcResult === "rejected";
-  if (!alreadyCancelledFromQcRejection && order.stage !== "accepted" && order.stage !== "dispatched") {
-    throw new Error(`Order ${order.orderNumber} cannot be cancelled from stage "${order.stage}"`);
-  }
-  if (alreadyCancelledFromQcRejection) {
-    // Unlike the accepted/dispatched paths, nothing about the order's state
-    // changes here to block a repeat call — the stage was already
-    // "cancelled" before this ran and stays that way. Without this check, a
-    // second fee-only call would post the cancellation fee a second time.
-    const alreadyFeeCharged = await prisma.auditEvent.findFirst({ where: { action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId } });
-    if (alreadyFeeCharged) {
-      throw new Error(`Order ${order.orderNumber} was already cancelled (and its fee, if any, already charged)`);
+    const alreadyCancelledFromQcRejection = order.stage === "cancelled" && order.qcResult === "rejected";
+    if (!alreadyCancelledFromQcRejection && order.stage !== "accepted" && order.stage !== "dispatched") {
+      throw new Error(`Order ${order.orderNumber} cannot be cancelled from stage "${order.stage}"`);
     }
-  }
 
-  if (order.stage === "accepted") {
-    for (const line of order.lines) {
-      const reservations = await prisma.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
-      for (const reservation of reservations) {
-        if (reservation.quantity.lessThanOrEqualTo(0)) continue;
-        await cancelReservedOrPickedQuantity({ reservationId: reservation.id, quantity: reservation.quantity, reason: params.reason, actorUserId });
+    if (alreadyCancelledFromQcRejection) {
+      // Unlike the accepted/dispatched paths, nothing about the order's
+      // stage changes here to block a repeat call — it was already
+      // "cancelled" and stays that way. Without this check, a second
+      // fee-only call would post the cancellation fee a second time. Both
+      // the check and the fee posting below run in this same serializable
+      // transaction, so two concurrent fee-only calls can't both pass it.
+      const alreadyFeeCharged = await tx.auditEvent.findFirst({ where: { action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId } });
+      if (alreadyFeeCharged) {
+        throw new Error(`Order ${order.orderNumber} was already cancelled (and its fee, if any, already charged)`);
+      }
+    } else {
+      // Atomic guard (docs/07-fleek-flow-fixes.md Fix 2): claims the stage
+      // change up front, so a concurrent second call sees count !== 1 and
+      // fails immediately instead of both racing through the stock reversal
+      // and fee posting below.
+      const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: order.stage }, data: { stage: "cancelled" } });
+      if (moved.count !== 1) {
+        throw new Error(`Order ${order.orderNumber} is no longer at stage "${order.stage}" — refresh the page`);
       }
     }
-  } else if (order.stage === "dispatched") {
-    for (const line of order.lines) {
-      const shipmentLines = await prisma.shipmentLine.findMany({ where: { orderLineId: line.id }, include: { pickAllocation: true } });
-      for (const sl of shipmentLines) {
-        if (!sl.pickAllocation) continue;
-        await receiveDispatchedStockBack({
-          costLayerId: sl.pickAllocation.costLayerId,
-          quantity: sl.quantity,
-          destinationState: "returning_from_fleek",
-          actorUserId,
-          relatedDocumentType: "SalesOrder",
-          relatedDocumentId: orderId,
-        });
+
+    if (order.stage === "accepted") {
+      for (const line of order.lines) {
+        const reservations = await tx.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
+        for (const reservation of reservations) {
+          if (reservation.quantity.lessThanOrEqualTo(0)) continue;
+          await cancelReservedOrPickedQuantity(
+            { reservationId: reservation.id, quantity: reservation.quantity, reason: params.reason, actorUserId },
+            tx,
+          );
+        }
+      }
+    } else if (order.stage === "dispatched") {
+      for (const line of order.lines) {
+        const shipmentLines = await tx.shipmentLine.findMany({ where: { orderLineId: line.id }, include: { pickAllocation: true } });
+        for (const sl of shipmentLines) {
+          if (!sl.pickAllocation) continue;
+          await receiveDispatchedStockBack(
+            {
+              costLayerId: sl.pickAllocation.costLayerId,
+              quantity: sl.quantity,
+              destinationState: "returning_from_fleek",
+              actorUserId,
+              relatedDocumentType: "SalesOrder",
+              relatedDocumentId: orderId,
+            },
+            tx,
+          );
+        }
       }
     }
-  }
 
-  const feeGbp = params.feeGbp !== undefined ? new Decimal(params.feeGbp) : new Decimal(0);
-  if (feeGbp.greaterThan(0)) {
-    await runSerializable(async (tx) => {
+    const feeGbp = params.feeGbp !== undefined ? new Decimal(params.feeGbp) : new Decimal(0);
+    if (feeGbp.greaterThan(0)) {
       const pkr = await pkrCurrency(tx);
       const rate = await resolveOrderPkrRate(tx, order, pkr.id);
       const feePkr = feeGbp.times(rate);
@@ -714,15 +752,14 @@ export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decim
           },
         ],
       });
+    }
+
+    await tx.auditEvent.create({
+      data: { actorUserId, action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId, reason: params.reason, afterJson: { feeGbp: feeGbp.toString() } },
     });
-  }
 
-  const updated = await prisma.salesOrder.update({ where: { id: orderId }, data: { stage: "cancelled" } });
-  await prisma.auditEvent.create({
-    data: { actorUserId, action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId, reason: params.reason, afterJson: { feeGbp: feeGbp.toString() } },
+    return tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
   });
-
-  return updated;
 }
 
 /** C7. From "in_transit" to "delivered". */
@@ -750,13 +787,13 @@ export async function recordPostDeliveryRefund(
   params: { amountGbp: Decimal | number; stockComingBack: boolean; lines?: { orderLineId: string; qty: Decimal | number }[]; reason: string },
   actorUserId: string,
 ) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "delivered");
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
+    assertStage(order, "delivered");
 
-  const amountGbp = new Decimal(params.amountGbp);
-  const refund = await createRefund({ orderId, amount: amountGbp, currencyId: order.currencyId, settledBy: "fleek_deduction" });
+    const amountGbp = new Decimal(params.amountGbp);
+    const refund = await createRefund({ orderId, amount: amountGbp, currencyId: order.currencyId, settledBy: "fleek_deduction" }, tx);
 
-  await runSerializable(async (tx) => {
     const pkr = await pkrCurrency(tx);
     const rate = await resolveOrderPkrRate(tx, order, pkr.id);
     const amountPkr = amountGbp.times(rate);
@@ -787,30 +824,33 @@ export async function recordPostDeliveryRefund(
         },
       ],
     });
-  });
 
-  let returnRequestId: string | null = null;
-  if (params.stockComingBack) {
-    const returnRequest = await createReturnRequest({ orderId, requestedByUserId: actorUserId });
-    returnRequestId = returnRequest.id;
-    for (const l of params.lines ?? []) {
-      await createReturnRequestLine({ returnRequestId: returnRequest.id, orderLineId: l.orderLineId, requestedQuantity: l.qty, reason: params.reason });
+    let returnRequestId: string | null = null;
+    if (params.stockComingBack) {
+      const returnRequest = await createReturnRequest({ orderId, requestedByUserId: actorUserId }, tx);
+      returnRequestId = returnRequest.id;
+      for (const l of params.lines ?? []) {
+        await createReturnRequestLine(
+          { returnRequestId: returnRequest.id, orderLineId: l.orderLineId, requestedQuantity: l.qty, reason: params.reason },
+          tx,
+        );
+      }
+      await tx.refund.update({ where: { id: refund.id }, data: { returnRequestId: returnRequest.id } });
     }
-    await prisma.refund.update({ where: { id: refund.id }, data: { returnRequestId: returnRequest.id } });
-  }
 
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_post_delivery_refund",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      reason: params.reason,
-      afterJson: { amountGbp: amountGbp.toString(), stockComingBack: params.stockComingBack, returnRequestId },
-    },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_post_delivery_refund",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        reason: params.reason,
+        afterJson: { amountGbp: amountGbp.toString(), stockComingBack: params.stockComingBack, returnRequestId },
+      },
+    });
+
+    return { refund, returnRequestId };
   });
-
-  return { refund, returnRequestId };
 }
 
 /**
