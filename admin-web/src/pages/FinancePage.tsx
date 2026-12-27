@@ -147,6 +147,8 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
   const [reference, setReference] = useState("");
   const [notes, setNotes] = useState("");
   const [selectedSettlements, setSelectedSettlements] = useState<Set<string>>(new Set());
+  const [settlementAmountByOrder, setSettlementAmountByOrder] = useState<Record<string, string>>({});
+  const [settlementReasonByOrder, setSettlementReasonByOrder] = useState<Record<string, string>>({});
   const [shippingByOrder, setShippingByOrder] = useState<Record<string, string>>({});
   const [selectedRefunds, setSelectedRefunds] = useState<Set<string>>(new Set());
   const [selectedCancellations, setSelectedCancellations] = useState<Set<string>>(new Set());
@@ -164,10 +166,17 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
     setSet(next);
   }
 
-  const lines: { orderId?: string; type: string; amountGbp: number }[] = [];
+  const lines: { orderId?: string; type: string; amountGbp: number; differenceReason?: string }[] = [];
   for (const s of items.orderSettlements) {
     if (!selectedSettlements.has(s.orderId)) continue;
-    lines.push({ orderId: s.orderId, type: "order_settlement", amountGbp: Number(s.suggestedAmountGbp) });
+    const enteredAmount = Number(settlementAmountByOrder[s.orderId] ?? s.suggestedAmountGbp);
+    const differs = Math.abs(enteredAmount - Number(s.suggestedAmountGbp)) >= 0.005;
+    lines.push({
+      orderId: s.orderId,
+      type: "order_settlement",
+      amountGbp: enteredAmount,
+      differenceReason: differs ? settlementReasonByOrder[s.orderId] : undefined,
+    });
     const shipping = Number(shippingByOrder[s.orderId] ?? 0);
     if (s.bundleType === "custom" && shipping > 0) {
       lines.push({ orderId: s.orderId, type: "shipping", amountGbp: -shipping });
@@ -190,6 +199,12 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
   const difference = payoutAmountNum - selectedTotal;
   const balanced = Math.abs(difference) < 0.005;
   const otherDeductionsMissingNote = otherDeductions.some((d) => Number(d.amountGbp) > 0 && !d.note.trim());
+  const missingDifferenceReason = lines.some(
+    (l) =>
+      l.type === "order_settlement" &&
+      !l.differenceReason &&
+      items.orderSettlements.some((s) => s.orderId === l.orderId && Math.abs(l.amountGbp - Number(s.suggestedAmountGbp)) >= 0.005),
+  );
 
   async function handleSubmit() {
     setError(null);
@@ -213,6 +228,8 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
       setSelectedCancellations(new Set());
       setOtherDeductions([]);
       setShippingByOrder({});
+      setSettlementAmountByOrder({});
+      setSettlementReasonByOrder({});
       setAmountGbp("");
       setReference("");
       setNotes("");
@@ -273,8 +290,11 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
               </tr>
             </thead>
             <tbody>
-              {items.orderSettlements.map((s) => (
-                <tr key={s.orderId}>
+              {items.orderSettlements.map((s) => {
+                const entered = settlementAmountByOrder[s.orderId] ?? s.suggestedAmountGbp;
+                const differs = Math.abs(Number(entered) - Number(s.suggestedAmountGbp)) >= 0.005;
+                return (
+                <tr key={s.orderId} style={differs ? { background: "rgba(245, 158, 11, 0.12)" } : undefined}>
                   <td>
                     <input
                       type="checkbox"
@@ -283,7 +303,25 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
                     />
                   </td>
                   <td>{s.orderNumber}</td>
-                  <td>{Number(s.suggestedAmountGbp).toFixed(2)}</td>
+                  <td>
+                    <input
+                      type="number"
+                      style={{ width: 80 }}
+                      step="0.01"
+                      value={entered}
+                      disabled={!selectedSettlements.has(s.orderId)}
+                      onChange={(e) => setSettlementAmountByOrder((v) => ({ ...v, [s.orderId]: e.target.value }))}
+                    />
+                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>expected £{Number(s.suggestedAmountGbp).toFixed(2)}</div>
+                    {differs && (
+                      <input
+                        placeholder="Reason for the difference"
+                        style={{ width: 160, marginTop: 4 }}
+                        value={settlementReasonByOrder[s.orderId] ?? ""}
+                        onChange={(e) => setSettlementReasonByOrder((v) => ({ ...v, [s.orderId]: e.target.value }))}
+                      />
+                    )}
+                  </td>
                   <td>{labelFor(s.bundleType)}</td>
                   <td>
                     {s.bundleType === "custom" && (
@@ -300,7 +338,8 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -395,7 +434,7 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
           Selected £{selectedTotal.toFixed(2)} · Payout £{payoutAmountNum.toFixed(2)} · Difference £{difference.toFixed(2)}
         </p>
         <button
-          disabled={submitting || !balanced || !receivingAccountId || !amountGbp || lines.length === 0 || otherDeductionsMissingNote}
+          disabled={submitting || !balanced || !receivingAccountId || !amountGbp || lines.length === 0 || otherDeductionsMissingNote || missingDifferenceReason}
           onClick={handleSubmit}
         >
           {submitting ? "Saving..." : "Record payout"}

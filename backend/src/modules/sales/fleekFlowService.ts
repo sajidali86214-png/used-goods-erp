@@ -488,7 +488,10 @@ interface FleekPayoutLineInput {
   orderId?: string;
   type: "order_settlement" | "shipping" | "refund_deduction" | "cancellation_fee" | "other_deduction";
   amountGbp: Decimal | number;
+  differenceReason?: string; // order_settlement only (Fix 5): required when amountGbp doesn't match the expected amount
 }
+
+const PAYOUT_RATE_MAX_AGE_DAYS = 3;
 
 /**
  * C5. Records a Fleek GBP remittance covering one or more orders and
@@ -518,6 +521,8 @@ export async function recordFleekPayout(
     reference?: string;
     notes?: string;
     lines: FleekPayoutLineInput[];
+    manualRateGbpToPkr?: Decimal | number; // required when no snapshot exists within PAYOUT_RATE_MAX_AGE_DAYS of payoutDate
+    manualRateReason?: string;
   },
   actorUserId: string,
 ) {
@@ -532,13 +537,43 @@ export async function recordFleekPayout(
 
   return runSerializable(async (tx) => {
     const pkr = await pkrCurrency(tx);
+    const gbp = await tx.currency.findUniqueOrThrow({ where: { code: "GBP" } });
     const receivingAccount = await tx.account.findUniqueOrThrow({ where: { id: params.receivingAccountId } });
-    const payoutRateSnapshot = await tx.exchangeRateSnapshot.findFirst({
-      where: { fromCurrencyId: receivingAccount.currencyId, toCurrencyId: pkr.id },
+    // docs/07-fleek-flow-fixes.md Fix 5: Fleek payouts are always GBP.
+    if (receivingAccount.currencyId !== gbp.id) {
+      throw new Error("The receiving account must be a GBP account — Fleek always pays in GBP");
+    }
+
+    // docs/07-fleek-flow-fixes.md Fix 5: use the rate captured on, or
+    // closest before, payoutDate — not just whatever's latest — so a
+    // payout entered late doesn't get today's rate.
+    let payoutRateSnapshot = await tx.exchangeRateSnapshot.findFirst({
+      where: { fromCurrencyId: receivingAccount.currencyId, toCurrencyId: pkr.id, capturedAt: { lte: params.payoutDate } },
       orderBy: { capturedAt: "desc" },
     });
-    if (!payoutRateSnapshot) {
-      throw new Error("No exchange rate available to convert this payout to PKR — run the daily refresh first");
+    const maxAgeMs = PAYOUT_RATE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+    const tooOld = payoutRateSnapshot && params.payoutDate.getTime() - payoutRateSnapshot.capturedAt.getTime() > maxAgeMs;
+    if (!payoutRateSnapshot || tooOld) {
+      if (params.manualRateGbpToPkr === undefined) {
+        throw new Error(
+          `No exchange rate within ${PAYOUT_RATE_MAX_AGE_DAYS} days of ${params.payoutDate.toISOString().slice(0, 10)} — provide manualRateGbpToPkr`,
+        );
+      }
+      if (!params.manualRateReason) {
+        throw new Error("manualRateReason is required when providing a manual exchange rate");
+      }
+      payoutRateSnapshot = await tx.exchangeRateSnapshot.create({
+        data: {
+          fromCurrencyId: receivingAccount.currencyId,
+          toCurrencyId: pkr.id,
+          rate: new Decimal(params.manualRateGbpToPkr),
+          source: "fleek payout (manual override)",
+          isManualOverride: true,
+          overrideReason: params.manualRateReason,
+          overrideByUserId: actorUserId,
+          capturedAt: params.payoutDate,
+        },
+      });
     }
 
     const payout = await tx.fleekPayout.create({
@@ -569,7 +604,7 @@ export async function recordFleekPayout(
       const line = params.lines[i]!;
       const lineAmountGbp = lineAmounts[i]!; // signed: plus is money to us, minus is a deduction
 
-      await tx.fleekPayoutLine.create({
+      const createdLine = await tx.fleekPayoutLine.create({
         data: { payoutId: payout.id, orderId: line.orderId, type: line.type, amountGbp: lineAmountGbp },
       });
 
@@ -581,6 +616,42 @@ export async function recordFleekPayout(
           throw new Error(`Order ${order.orderNumber} is not awaiting payout (stage: ${order.stage})`);
         }
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
+
+        // docs/07-fleek-flow-fixes.md Fix 5: check the entered amount
+        // against what's actually owed (kept value minus locked commission)
+        // instead of trusting whatever was typed.
+        const keptValue = await computeOrderSettlementExpectedGbp(tx, order.id);
+        const expectedAmountGbp = keptValue.minus(order.commissionAmountLocked ?? new Decimal(0));
+        const differenceGbp = lineAmountGbp.minus(expectedAmountGbp);
+        if (!differenceGbp.isZero() && !line.differenceReason) {
+          throw new Error(
+            `Order ${order.orderNumber}: entered amount ${lineAmountGbp.toString()} differs from the expected ${expectedAmountGbp.toString()} — a differenceReason is required`,
+          );
+        }
+        await tx.fleekPayoutLine.update({
+          where: { id: createdLine.id },
+          data: { expectedAmountGbp, differenceGbp, differenceReason: differenceGbp.isZero() ? null : line.differenceReason },
+        });
+        if (!differenceGbp.isZero()) {
+          const differencePkr = differenceGbp.abs().times(rate);
+          const salesRevenue = await controlAccount(tx, "SALES_REVENUE");
+          await postBalancedWithin(tx, {
+            relatedDocumentType: "SalesOrderFleekPayoutDifference",
+            relatedDocumentId: order.id,
+            actorUserId,
+            entries:
+              differenceGbp.lessThan(0)
+                ? [
+                    { accountId: marketplaceFees.id, direction: "debit", amount: differencePkr, currencyId: pkr.id },
+                    { accountId: fleekReceivable.id, direction: "credit", amount: differencePkr, currencyId: pkr.id },
+                  ]
+                : [
+                    { accountId: fleekReceivable.id, direction: "debit", amount: differencePkr, currencyId: pkr.id },
+                    { accountId: salesRevenue.id, direction: "credit", amount: differencePkr, currencyId: pkr.id },
+                  ],
+          });
+        }
+
         bookedTotalPkr = bookedTotalPkr.plus(lineAmountGbp.times(rate));
         await tx.salesOrder.update({ where: { id: order.id }, data: { stage: "in_transit" } });
       } else if (line.type === "shipping") {
@@ -625,17 +696,35 @@ export async function recordFleekPayout(
         if (lineAmountGbp.greaterThanOrEqualTo(0)) throw new Error("refund_deduction amount must be negative (it's a deduction)");
         const magnitude = lineAmountGbp.negated();
         const refund = await tx.refund.findFirstOrThrow({
-          where: { orderId: line.orderId, settledBy: "fleek_deduction", status: "pending" },
+          where: { orderId: line.orderId, settledBy: "fleek_deduction", status: { in: ["pending", "partially_refunded"] } },
         });
+        // docs/07-fleek-flow-fixes.md Fix 5: a deduction can't clear more
+        // than what's actually owed; deducting less than the full amount
+        // leaves the remainder pending for a later payout.
+        if (magnitude.greaterThan(refund.amount)) {
+          throw new Error(`Cannot deduct ${magnitude.toString()} — only ${refund.amount.toString()} of this refund is outstanding`);
+        }
         const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: line.orderId } });
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
         bookedTotalPkr = bookedTotalPkr.minus(magnitude.times(rate));
-        await tx.refund.update({ where: { id: refund.id }, data: { status: "refunded", paidAt: new Date() } });
+        const remaining = refund.amount.minus(magnitude);
+        await tx.refund.update({
+          where: { id: refund.id },
+          data: remaining.isZero() ? { status: "refunded", paidAt: new Date() } : { amount: remaining, status: "partially_refunded" },
+        });
       } else if (line.type === "cancellation_fee") {
         if (!line.orderId) throw new Error("cancellation_fee line requires an orderId");
         if (lineAmountGbp.greaterThanOrEqualTo(0)) throw new Error("cancellation_fee amount must be negative (it's a deduction)");
         const magnitude = lineAmountGbp.negated();
         const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: line.orderId } });
+        // docs/07-fleek-flow-fixes.md Fix 5: must equal the fee actually
+        // posted at cancellation (stored directly on the order), not just
+        // whatever's typed here.
+        if (!order.cancellationFeeGbp || !magnitude.equals(order.cancellationFeeGbp)) {
+          throw new Error(
+            `Order ${order.orderNumber}: cancellation fee entered (${magnitude.toString()}) does not match the fee posted at cancellation (${order.cancellationFeeGbp?.toString() ?? "0"})`,
+          );
+        }
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
         bookedTotalPkr = bookedTotalPkr.minus(magnitude.times(rate));
         // Already posted at cancellation time (C6) — this line just clears it against a real payout.
@@ -771,6 +860,10 @@ export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decim
 
     const feeGbp = params.feeGbp !== undefined ? new Decimal(params.feeGbp) : new Decimal(0);
     if (feeGbp.greaterThan(0)) {
+      // docs/07-fleek-flow-fixes.md Fix 5: stored directly so a payout's
+      // cancellation_fee line can check against it without parsing the
+      // audit event this action also writes below.
+      await tx.salesOrder.update({ where: { id: orderId }, data: { cancellationFeeGbp: feeGbp } });
       const pkr = await pkrCurrency(tx);
       const rate = await resolveOrderPkrRate(tx, order, pkr.id);
       const feePkr = feeGbp.times(rate);
@@ -1014,6 +1107,27 @@ export async function listNeedsAttention(limits?: { qcDays?: number; returnDays?
  * stored on the order; "not yet cleared" means no FleekPayoutLine of that
  * type references this order yet).
  */
+/**
+ * The amount Fleek owes for a kept-value settlement: kept value (QC-approved
+ * quantity at its net unit price) minus the commission locked at acceptance.
+ * Shared by listFleekPayoutOpenItems (the suggested amount shown on the
+ * form) and recordFleekPayout (Fix 5: what an entered amount is checked
+ * against).
+ */
+async function computeOrderSettlementExpectedGbp(db: Prisma.TransactionClient, orderId: string) {
+  const qcLines = await db.qcResultLine.findMany({ where: { orderId } });
+  const lines = await db.salesOrderLine.findMany({ where: { orderId } });
+  const lineById = new Map(lines.map((l) => [l.id, l]));
+  let keptValue = new Decimal(0);
+  for (const qcLine of qcLines) {
+    const line = lineById.get(qcLine.orderLineId);
+    if (!line) continue;
+    const netUnitPrice = netUnitPriceAfterDiscount(line.unitPrice ?? new Decimal(0), line.quantity, line.discountType, line.discountValue);
+    keptValue = keptValue.plus(qcLine.keptQty.times(netUnitPrice));
+  }
+  return keptValue;
+}
+
 export async function listFleekPayoutOpenItems() {
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);
@@ -1024,16 +1138,7 @@ export async function listFleekPayoutOpenItems() {
   });
   const orderSettlements = await Promise.all(
     awaitingPayoutOrders.map(async (order) => {
-      const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-      const lines = await prisma.salesOrderLine.findMany({ where: { orderId: order.id } });
-      const lineById = new Map(lines.map((l) => [l.id, l]));
-      let keptValue = new Decimal(0);
-      for (const qcLine of qcLines) {
-        const line = lineById.get(qcLine.orderLineId);
-        if (!line) continue;
-        const netUnitPrice = netUnitPriceAfterDiscount(line.unitPrice ?? new Decimal(0), line.quantity, line.discountType, line.discountValue);
-        keptValue = keptValue.plus(qcLine.keptQty.times(netUnitPrice));
-      }
+      const keptValue = await computeOrderSettlementExpectedGbp(prisma as unknown as Prisma.TransactionClient, order.id);
       const commission = order.commissionAmountLocked ?? new Decimal(0);
       return {
         orderId: order.id,
@@ -1056,19 +1161,17 @@ export async function listFleekPayoutOpenItems() {
     suggestedAmountGbp: r.amount.negated(),
   }));
 
-  const cancelEvents = await prisma.auditEvent.findMany({
-    where: { action: "fleek_cancel", entityType: "SalesOrder" },
-    orderBy: { createdAt: "desc" },
+  // docs/07-fleek-flow-fixes.md Fix 5: the fee is stored directly on the
+  // order at cancellation time, rather than parsed back out of the
+  // fleek_cancel audit event.
+  const cancelledWithFee = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, cancellationFeeGbp: { gt: 0 } },
   });
   const cancellationFees: { orderId: string; orderNumber: string; suggestedAmountGbp: Decimal }[] = [];
-  for (const event of cancelEvents) {
-    const feeGbp = new Decimal(((event.afterJson as Record<string, unknown> | null)?.feeGbp as string | undefined) ?? "0");
-    if (feeGbp.lessThanOrEqualTo(0)) continue;
-    const order = await prisma.salesOrder.findFirst({ where: { id: event.entityId, channelId: { in: channelIds } } });
-    if (!order) continue;
+  for (const order of cancelledWithFee) {
     const alreadyCleared = await prisma.fleekPayoutLine.findFirst({ where: { orderId: order.id, type: "cancellation_fee" } });
     if (alreadyCleared) continue;
-    cancellationFees.push({ orderId: order.id, orderNumber: order.orderNumber, suggestedAmountGbp: feeGbp.negated() });
+    cancellationFees.push({ orderId: order.id, orderNumber: order.orderNumber, suggestedAmountGbp: order.cancellationFeeGbp!.negated() });
   }
 
   return { orderSettlements, refundDeductions, cancellationFees };

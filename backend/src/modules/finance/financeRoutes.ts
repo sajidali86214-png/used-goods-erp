@@ -81,12 +81,15 @@ const fleekPayoutSchema = z.object({
   receivingAccountId: z.string().uuid(),
   reference: z.string().optional(),
   notes: z.string().optional(),
+  manualRateGbpToPkr: z.number().positive().optional(),
+  manualRateReason: z.string().optional(),
   lines: z
     .array(
       z.object({
         orderId: z.string().uuid().optional(),
         type: z.enum(["order_settlement", "shipping", "refund_deduction", "cancellation_fee", "other_deduction"]),
         amountGbp: z.number(),
+        differenceReason: z.string().optional(),
       }),
     )
     .min(1),
