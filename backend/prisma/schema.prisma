@@ -971,6 +971,7 @@ model SalesOrder {
   estimatedShipping      Decimal?  @db.Decimal(18, 4) // custom bundle only; superseded by actualShipping once the payout arrives
   actualShipping         Decimal?  @db.Decimal(18, 4) // set from the payout (C5)
   cancellationFeeGbp     Decimal?  @db.Decimal(18, 4) // docs/07-fleek-flow-fixes.md Fix 5: set at cancellation (C6), so a payout's cancellation_fee line can check against it directly instead of parsing the audit event
+  shippingReviewedAt     DateTime? // Fix 6: a manager acknowledging an over-estimate shipping cost clears it from Needs attention
   qcResult               String? // all_approved | partly_approved | rejected
   qcAt                   DateTime?
   deliveredAt            DateTime?
@@ -1292,15 +1293,16 @@ model FleekPayout {
 }
 
 model FleekPayoutLine {
-  id                String   @id @default(uuid())
-  branchId          String   @default("00000000-0000-0000-0000-000000000001")
+  id                String    @id @default(uuid())
+  branchId          String    @default("00000000-0000-0000-0000-000000000001")
   payoutId          String
   orderId           String?
   type              String // order_settlement | shipping | refund_deduction | cancellation_fee | other_deduction
-  amountGbp         Decimal  @db.Decimal(18, 4) // signed: plus is money to us, minus is a deduction
-  expectedAmountGbp Decimal? @db.Decimal(18, 4) // order_settlement only (Fix 5): kept value minus locked commission
-  differenceGbp     Decimal? @db.Decimal(18, 4) // order_settlement only: amountGbp minus expectedAmountGbp, signed
+  amountGbp         Decimal   @db.Decimal(18, 4) // signed: plus is money to us, minus is a deduction
+  expectedAmountGbp Decimal?  @db.Decimal(18, 4) // order_settlement only (Fix 5): kept value minus locked commission
+  differenceGbp     Decimal?  @db.Decimal(18, 4) // order_settlement only: amountGbp minus expectedAmountGbp, signed
   differenceReason  String? // required when differenceGbp is non-zero
+  differenceSeenAt  DateTime? // Fix 6: a manager acknowledging the difference clears it from Needs attention
 
   branch Branch      @relation(fields: [branchId], references: [id])
   payout FleekPayout @relation(fields: [payoutId], references: [id])

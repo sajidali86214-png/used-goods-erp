@@ -127,12 +127,22 @@ interface FleekOpenItems {
   refundDeductions: FleekRefundDeduction[];
   cancellationFees: FleekCancellationFee[];
 }
+interface FleekPayoutLine {
+  id: string;
+  orderId: string | null;
+  type: string;
+  amountGbp: string;
+  expectedAmountGbp: string | null;
+  differenceGbp: string | null;
+  differenceReason: string | null;
+  differenceSeenAt: string | null;
+}
 interface FleekPayout {
   id: string;
   payoutDate: string;
   amountGbp: string;
   reference: string | null;
-  lines: { id: string; orderId: string | null; type: string; amountGbp: string }[];
+  lines: FleekPayoutLine[];
 }
 
 function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; currencies: Currency[] }) {
@@ -458,7 +468,33 @@ function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; curren
                 <td>{new Date(p.payoutDate).toLocaleDateString()}</td>
                 <td>{Number(p.amountGbp).toFixed(2)}</td>
                 <td>{p.reference ?? "—"}</td>
-                <td>{p.lines.length}</td>
+                <td>
+                  {p.lines.length}
+                  {p.lines.some((l) => l.differenceGbp && Number(l.differenceGbp) !== 0 && !l.differenceSeenAt) && (
+                    <span className="badge" style={{ marginLeft: 6, background: "rgba(245, 158, 11, 0.15)", color: "#b45309" }}>
+                      difference
+                    </span>
+                  )}
+                  {p.lines
+                    .filter((l) => l.differenceGbp && Number(l.differenceGbp) !== 0)
+                    .map((l) => (
+                      <div key={l.id} style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                        £{Number(l.differenceGbp).toFixed(2)} vs expected £{Number(l.expectedAmountGbp).toFixed(2)} — {l.differenceReason}
+                        {!l.differenceSeenAt && (
+                          <button
+                            className="secondary"
+                            style={{ marginLeft: 6, fontSize: 11, padding: "1px 6px" }}
+                            onClick={async () => {
+                              await api.post(`/finance/fleek-payout-lines/${l.id}/difference-seen`, {});
+                              payouts.reload();
+                            }}
+                          >
+                            Seen
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </td>
               </tr>
             ))}
           </tbody>

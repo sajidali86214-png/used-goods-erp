@@ -21,7 +21,7 @@ import { postManualAdjustment } from "../admin/deletionService.js";
 import { mediaUrl } from "../media/storage.js";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal } from "../../lib/money.js";
-import { recordFleekPayout, listFleekPayoutOpenItems } from "../sales/fleekFlowService.js";
+import { recordFleekPayout, listFleekPayoutOpenItems, markPayoutDifferenceSeen } from "../sales/fleekFlowService.js";
 
 /** receiptMediaAssetId is a plain reference (no Prisma relation), so attaching a viewable URL needs its own batch lookup rather than an `include`. */
 async function attachReceiptUrls<T extends { receiptMediaAssetId: string | null }>(rows: T[]): Promise<(T & { receiptUrl: string | null })[]> {
@@ -401,6 +401,18 @@ export async function financeRoutes(app: FastifyInstance) {
       const body = fleekPayoutSchema.parse(request.body);
       const payout = await recordFleekPayout(body, request.authUser!.id);
       return reply.code(201).send(payout);
+    },
+  );
+
+  // docs/07-fleek-flow-fixes.md Fix 6: acknowledges a payout settlement
+  // difference so it stops showing up in Needs attention.
+  app.post(
+    "/finance/fleek-payout-lines/:id/difference-seen",
+    { preHandler: requirePermission("finance.payment") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const line = await markPayoutDifferenceSeen(id);
+      return reply.send(line);
     },
   );
 }

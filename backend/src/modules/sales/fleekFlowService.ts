@@ -1034,61 +1034,111 @@ export async function autoCloseFleekOrders(actorUserId: string) {
   return { closed };
 }
 
+const NEEDS_ATTENTION_DEFAULTS = {
+  qc_days: 5,
+  return_days: 14,
+  payout_days: 14,
+  shipping_overage_pct: 20,
+};
+
+/** Reads one Settings-configurable number (docs/07-fleek-flow-fixes.md Fix 6), falling back to the doc's own default when unset. */
+async function needsAttentionLimit(key: keyof typeof NEEDS_ATTENTION_DEFAULTS): Promise<number> {
+  const row = await prisma.appSetting.findUnique({ where: { key: `fleek_needs_attention_${key}` } });
+  if (!row) return NEEDS_ATTENTION_DEFAULTS[key];
+  const n = Number(row.value);
+  return Number.isFinite(n) ? n : NEEDS_ATTENTION_DEFAULTS[key];
+}
+
 /**
  * C10. Derived "needs attention" list — never a stage, just a read-time
- * flag. Default day-limits match the doc's own defaults (QC 5 days,
- * returns 14 days, payout 14 days); a payout difference or shipping >20%
- * over estimate are always flagged regardless of timing.
+ * flag. docs/07-fleek-flow-fixes.md Fix 6: each rule is checked against
+ * whichever orders it actually applies to (not just dispatched/
+ * awaiting_payout — a returned-pieces or shipping problem is just as real
+ * on a delivered or closed order), using a handful of bulk queries (one
+ * per rule) rather than a query per order. Day-limits and the shipping
+ * overage % are configurable via Settings (PUT /settings/app/:key),
+ * falling back to the doc's own defaults when unset.
  */
-export async function listNeedsAttention(limits?: { qcDays?: number; returnDays?: number; payoutDays?: number }) {
-  const qcDays = limits?.qcDays ?? 5;
-  const returnDays = limits?.returnDays ?? 14;
-  const payoutDays = limits?.payoutDays ?? 14;
+export async function listNeedsAttention() {
+  const [qcDays, returnDays, payoutDays, shippingOveragePct] = await Promise.all([
+    needsAttentionLimit("qc_days"),
+    needsAttentionLimit("return_days"),
+    needsAttentionLimit("payout_days"),
+    needsAttentionLimit("shipping_overage_pct"),
+  ]);
   const now = Date.now();
   const dayMs = 24 * 60 * 60 * 1000;
+  const qcCutoff = new Date(now - qcDays * dayMs);
+  const payoutCutoff = new Date(now - payoutDays * dayMs);
+  const returnCutoff = new Date(now - returnDays * dayMs);
 
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);
   if (channelIds.length === 0) return [];
 
-  const orders = await prisma.salesOrder.findMany({
-    where: { channelId: { in: channelIds }, stage: { in: ["dispatched", "awaiting_payout"] } },
-    include: { shipments: true },
-  });
-
   const flagged: { orderId: string; orderNumber: string; reason: string }[] = [];
 
-  for (const order of orders) {
-    if (order.stage === "dispatched") {
-      const lastDispatch = order.shipments.reduce<Date | null>((latest, s) => {
-        if (!s.dispatchedAt) return latest;
-        return !latest || s.dispatchedAt > latest ? s.dispatchedAt : latest;
-      }, null);
-      if (lastDispatch && now - lastDispatch.getTime() > qcDays * dayMs) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `dispatched more than ${qcDays} days ago with no QC result` });
-      }
-    }
-
-    if (order.stage === "awaiting_payout" && order.qcAt && now - order.qcAt.getTime() > payoutDays * dayMs) {
-      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `awaiting payout for more than ${payoutDays} days` });
-    }
-
-    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-    for (const qcLine of qcLines) {
-      const outstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
-      if (outstanding.greaterThan(0) && qcLine.createdAt.getTime() < now - returnDays * dayMs) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `returning pieces not received ${returnDays} days after QC` });
-      }
-    }
-
-    if (order.estimatedShipping && order.actualShipping) {
-      const overage = order.actualShipping.minus(order.estimatedShipping).dividedBy(order.estimatedShipping);
-      if (overage.greaterThan(0.2)) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: "actual shipping was more than 20% above the estimate" });
-      }
+  // Rule 1 — QC overdue: stage dispatched, last dispatch older than the limit.
+  const dispatchedOrders = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, stage: "dispatched" },
+    include: { shipments: { select: { dispatchedAt: true } } },
+  });
+  for (const order of dispatchedOrders) {
+    const lastDispatch = order.shipments.reduce<Date | null>((latest, s) => {
+      if (!s.dispatchedAt) return latest;
+      return !latest || s.dispatchedAt > latest ? s.dispatchedAt : latest;
+    }, null);
+    if (lastDispatch && lastDispatch < qcCutoff) {
+      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `dispatched more than ${qcDays} days ago with no QC result` });
     }
   }
 
+  // Rule 2 — payout overdue: stage awaiting_payout, qcAt older than the limit.
+  const overduePayoutOrders = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, stage: "awaiting_payout", qcAt: { lt: payoutCutoff } },
+  });
+  for (const order of overduePayoutOrders) {
+    flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `awaiting payout for more than ${payoutDays} days` });
+  }
+
+  // Rule 3 — returned pieces overdue: any FleekReturnBatch still outstanding, any stage.
+  const oldBatches = await prisma.fleekReturnBatch.findMany({
+    where: { order: { channelId: { in: channelIds } }, createdAt: { lt: returnCutoff } },
+    include: { order: { select: { id: true, orderNumber: true } } },
+  });
+  for (const batch of oldBatches) {
+    if (batch.qty.minus(batch.receivedQty).greaterThan(0)) {
+      flagged.push({ orderId: batch.order.id, orderNumber: batch.order.orderNumber, reason: `returning pieces not received ${returnDays} days after they were flagged` });
+    }
+  }
+
+  // Rule 4 — shipping over estimate: any stage, until "Seen".
+  const shippingOrders = await prisma.salesOrder.findMany({
+    where: {
+      channelId: { in: channelIds },
+      estimatedShipping: { not: null },
+      actualShipping: { not: null },
+      shippingReviewedAt: null,
+    },
+  });
+  for (const order of shippingOrders) {
+    const overage = order.actualShipping!.minus(order.estimatedShipping!).dividedBy(order.estimatedShipping!).times(100);
+    if (overage.greaterThan(shippingOveragePct)) {
+      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `actual shipping was more than ${shippingOveragePct}% above the estimate` });
+    }
+  }
+
+  // Rule 5 — a payout settlement difference (Fix 5), until "Seen".
+  const differingLines = await prisma.fleekPayoutLine.findMany({
+    where: { order: { channelId: { in: channelIds } }, differenceGbp: { not: 0 }, differenceSeenAt: null },
+    include: { order: { select: { id: true, orderNumber: true } } },
+  });
+  for (const line of differingLines) {
+    if (!line.order) continue;
+    flagged.push({ orderId: line.order.id, orderNumber: line.order.orderNumber, reason: `payout settlement differed by £${line.differenceGbp!.toString()}` });
+  }
+
+  // Rule 6 — old order (unchanged).
   const legacyOrders = await prisma.salesOrder.findMany({ where: { channelId: { in: channelIds }, legacy: true } });
   for (const order of legacyOrders) {
     flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: "Check this old order" });
@@ -1097,16 +1147,16 @@ export async function listNeedsAttention(limits?: { qcDays?: number; returnDays?
   return flagged;
 }
 
-/**
- * Candidates for a new Fleek payout (Part F4's pre-filled tick list):
- * awaiting_payout orders (each a potential order_settlement line — amount is
- * the kept value minus the locked commission, i.e. what Fleek owes before
- * shipping), pending fleek_deduction refunds (refund_deduction lines), and
- * any cancellation fee not yet cleared by a payout (cancellation_fee lines
- * — read from the fleek_cancel audit event, since the fee itself isn't
- * stored on the order; "not yet cleared" means no FleekPayoutLine of that
- * type references this order yet).
- */
+/** Fix 6: a manager acknowledging an over-estimate shipping cost, clearing it from Needs attention. */
+export async function markShippingReviewed(orderId: string) {
+  return prisma.salesOrder.update({ where: { id: orderId }, data: { shippingReviewedAt: new Date() } });
+}
+
+/** Fix 6: a manager acknowledging a payout settlement difference, clearing it from Needs attention. */
+export async function markPayoutDifferenceSeen(payoutLineId: string) {
+  return prisma.fleekPayoutLine.update({ where: { id: payoutLineId }, data: { differenceSeenAt: new Date() } });
+}
+
 /**
  * The amount Fleek owes for a kept-value settlement: kept value (QC-approved
  * quantity at its net unit price) minus the commission locked at acceptance.
@@ -1128,6 +1178,16 @@ async function computeOrderSettlementExpectedGbp(db: Prisma.TransactionClient, o
   return keptValue;
 }
 
+/**
+ * Candidates for a new Fleek payout (Part F4's pre-filled tick list):
+ * awaiting_payout orders (each a potential order_settlement line — amount is
+ * the kept value minus the locked commission, i.e. what Fleek owes before
+ * shipping), pending fleek_deduction refunds (refund_deduction lines), and
+ * any cancellation fee not yet cleared by a payout (cancellation_fee lines
+ * — read from cancellationFeeGbp, stored directly on the order at
+ * cancellation; "not yet cleared" means no FleekPayoutLine of that type
+ * references this order yet).
+ */
 export async function listFleekPayoutOpenItems() {
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);

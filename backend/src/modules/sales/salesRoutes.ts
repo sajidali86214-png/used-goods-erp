@@ -44,6 +44,7 @@ import {
   recordPostDeliveryRefund,
   listNeedsAttention,
   autoCloseFleekOrders,
+  markShippingReviewed,
 } from "./fleekFlowService.js";
 
 const createOrderSchema = z.object({
@@ -900,4 +901,15 @@ export async function salesRoutes(app: FastifyInstance) {
     },
   );
 
+  // docs/07-fleek-flow-fixes.md Fix 6: acknowledges an over-estimate
+  // shipping cost so it stops showing up in Needs attention.
+  app.post(
+    "/sales/orders/:id/fleek/shipping-reviewed",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const result = await markShippingReviewed(id);
+      return reply.send(result);
+    },
+  );
 }

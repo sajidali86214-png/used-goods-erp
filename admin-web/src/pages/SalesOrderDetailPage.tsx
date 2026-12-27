@@ -115,6 +115,7 @@ interface OrderDetail {
   commissionAmountLocked: string | null;
   estimatedShipping: string | null;
   actualShipping: string | null;
+  shippingReviewedAt: string | null;
   qcResult: "all_approved" | "partly_approved" | "rejected" | null;
   deliveredAt: string | null;
   closedAt: string | null;
@@ -789,6 +790,19 @@ function FleekOrderPanel({
     }
   }
 
+  async function handleMarkShippingReviewed() {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.post(`/sales/orders/${order.id}/fleek/shipping-reviewed`, {});
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not mark this reviewed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const cancelled = order.stage === "cancelled";
   const stepIndex = FLEEK_STEPS.indexOf(order.stage as (typeof FLEEK_STEPS)[number]);
 
@@ -825,6 +839,15 @@ function FleekOrderPanel({
             {" "}
             · Est. shipping £{Number(order.estimatedShipping ?? 0).toLocaleString()}
             {order.actualShipping !== null && ` · Actual shipping £${Number(order.actualShipping).toLocaleString()}`}
+            {order.actualShipping !== null &&
+              order.estimatedShipping !== null &&
+              Number(order.actualShipping) > Number(order.estimatedShipping) &&
+              !order.shippingReviewedAt &&
+              canAct && (
+                <button className="secondary" style={{ marginLeft: 8 }} disabled={busy} onClick={handleMarkShippingReviewed}>
+                  Mark shipping reviewed
+                </button>
+              )}
           </>
         )}
         {order.bundleType === "direct" && " · Direct bundle — shipping never posts to our books"}
