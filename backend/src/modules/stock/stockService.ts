@@ -139,6 +139,7 @@ interface GradeTransferInput {
   actorUserId: string;
   sourceState?: string; // defaults to "inspection" — the state the source quantity is being decremented from
   destinationState?: string; // defaults to "saleable"
+  allowPartialSource?: boolean; // docs/07-fleek-flow-fixes.md Fix 4 — lets splits total less than the source state's on-hand quantity, leaving the rest in place, instead of requiring the whole batch be graded in one call
 }
 
 /**
@@ -180,11 +181,19 @@ export async function gradeTransfer(input: GradeTransferInput, outerTx?: Prisma.
         },
       },
     });
-    assertEqual(
-      totalSplit,
-      sourceStateRow.onHandQty,
-      `Grading transfer must conserve the full "${sourceState}" on-hand quantity`,
-    );
+    if (input.allowPartialSource) {
+      if (totalSplit.greaterThan(sourceStateRow.onHandQty)) {
+        throw new Error(
+          `Cannot transfer ${totalSplit.toString()} — only ${sourceStateRow.onHandQty.toString()} available in this "${sourceState}" batch`,
+        );
+      }
+    } else {
+      assertEqual(
+        totalSplit,
+        sourceStateRow.onHandQty,
+        `Grading transfer must conserve the full "${sourceState}" on-hand quantity`,
+      );
+    }
 
     const remainingAfter = source.quantityRemaining.minus(totalSplit);
     assertNonNegative(remainingAfter, "Source cost layer would go negative");

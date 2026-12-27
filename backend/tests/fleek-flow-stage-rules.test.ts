@@ -237,8 +237,8 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
     });
     expect(returningBefore.length).toBe(2); // two separate batches, one per cost layer
 
-    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[0]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
-    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[1]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: returningBefore[0]!.onHandQty.toNumber() }] }], user.id);
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: returningBefore[1]!.onHandQty.toNumber() }] }], user.id);
 
     const returningAfter = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
     expect(returningAfter.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(0);
@@ -247,7 +247,7 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
 
     // A third attempt to receive more than what's left outstanding is rejected.
     await expect(
-      receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: 1, gradeId: gradeA.id, binId: bin.id }], user.id),
+      receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: 1 }] }], user.id),
     ).rejects.toThrow(/still outstanding/);
   });
 

@@ -233,7 +233,12 @@ const fleekQcSchema = z.object({
 
 const fleekReturnedPiecesSchema = z.object({
   lines: z
-    .array(z.object({ orderLineId: z.string().uuid(), qty: z.number().positive(), gradeId: z.string().uuid(), binId: z.string().uuid() }))
+    .array(
+      z.object({
+        orderLineId: z.string().uuid(),
+        grades: z.array(z.object({ gradeId: z.string().uuid(), binId: z.string().uuid(), qty: z.number().positive() })).min(1),
+      }),
+    )
     .min(1),
 });
 
@@ -400,6 +405,7 @@ export async function salesRoutes(app: FastifyInstance) {
           returnRequests: true,
           refunds: true,
           qcResultLines: true,
+          fleekReturnBatches: true,
         },
       });
       if (!order) return reply.code(404).send({ error: "not_found" });

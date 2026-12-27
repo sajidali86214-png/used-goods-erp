@@ -207,7 +207,7 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
     let totalKeptQty = new Decimal(0);
     let totalRejectedQty = new Decimal(0);
     const qcResultLinesData: { orderLineId: string; dispatchedQty: Decimal; keptQty: Decimal; rejectedQty: Decimal }[] = [];
-    const rejectionMoves: { costLayerId: string; qty: Decimal }[] = [];
+    const rejectionMoves: { orderLineId: string; costLayerId: string; qty: Decimal }[] = [];
 
     for (const input of lines) {
       const orderLine = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
@@ -241,7 +241,7 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
           totalCogsPkr = totalCogsPkr.plus(keepFromThis.times(sl.pickAllocation.costLayer.unitCost));
         }
         if (rejectFromThis.greaterThan(0)) {
-          rejectionMoves.push({ costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
+          rejectionMoves.push({ orderLineId: input.orderLineId, costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
           remainingToReject = remainingToReject.minus(rejectFromThis);
         }
       }
@@ -269,6 +269,9 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
         },
         tx,
       );
+      await tx.fleekReturnBatch.create({
+        data: { orderId, orderLineId: move.orderLineId, costLayerId: move.costLayerId, qty: move.qty, source: "qc_rejection" },
+      });
     }
 
     await tx.qcResultLine.createMany({ data: qcResultLinesData.map((l) => ({ ...l, orderId })) });
@@ -356,75 +359,73 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
   });
 }
 
-interface ReceiveReturnedPiecesInput {
-  orderLineId: string;
-  qty: Decimal | number;
+interface ReceiveReturnedPiecesGradeInput {
   gradeId: string;
   binId: string;
+  qty: Decimal | number;
+}
+
+interface ReceiveReturnedPiecesInput {
+  orderLineId: string;
+  grades: ReceiveReturnedPiecesGradeInput[];
 }
 
 /**
- * C4. Grades rejected-and-returned pieces back to saleable, at their
- * original cost (gradeTransfer, generalized in Part C to source from
- * "returning_from_fleek"). gradeTransfer must conserve the FULL amount of
- * whatever StockState row it drains (acceptance test #1 — no silent
- * partial loss), so `qty` must exactly match one or more complete
- * "returning_from_fleek" batches for this product; it can't slice an
- * arbitrary partial amount out of a shared batch. Doing this across
- * several calls (as physical parcels arrive) is what Part C4's "done in
- * parts" means in practice.
+ * C4. Grades pieces returning from Fleek back to saleable, at their
+ * original cost — QC rejections and cancellations after dispatch both
+ * leave a FleekReturnBatch row (docs/07-fleek-flow-fixes.md Fix 4) tracking
+ * exactly how many pieces, from which cost layer, belong to THIS order's
+ * line. Draining is scoped to this order's own batches (oldest first), so
+ * one order can never take another order's returning pieces even when
+ * they share a cost layer; any quantity up to what's outstanding is
+ * allowed (gradeTransfer's allowPartialSource), and a single call can
+ * split the pieces across several grades.
  */
 export async function receiveReturnedPieces(orderId: string, lines: ReceiveReturnedPiecesInput[], actorUserId: string) {
   return runSerializable(async (tx) => {
-    const results = [];
     for (const input of lines) {
-      const qty = new Decimal(input.qty);
-      const orderLine = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
-      const qcLine = await tx.qcResultLine.findFirstOrThrow({ where: { orderId, orderLineId: input.orderLineId } });
-      const stillOutstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
-      if (qty.greaterThan(stillOutstanding)) {
-        throw new Error(`Only ${stillOutstanding.toString()} of this line's rejected pieces are still outstanding`);
-      }
+      const totalRequested = sumDecimal(input.grades.map((g) => new Decimal(g.qty)));
 
-      const returningStates = await tx.stockState.findMany({
-        where: { productId: orderLine.productId, state: "returning_from_fleek" },
-        include: { costLayer: true },
-        orderBy: { costLayer: { createdAt: "asc" } },
+      const batches = await tx.fleekReturnBatch.findMany({
+        where: { orderId, orderLineId: input.orderLineId },
+        orderBy: { createdAt: "asc" },
       });
-
-      let remaining = qty;
-      const toDrain: typeof returningStates = [];
-      for (const state of returningStates) {
-        if (remaining.lessThanOrEqualTo(0)) break;
-        if (state.onHandQty.lessThanOrEqualTo(0)) continue;
-        toDrain.push(state);
-        remaining = remaining.minus(state.onHandQty);
-      }
-      if (!remaining.isZero()) {
-        const available = sumDecimal(toDrain.map((s) => s.onHandQty));
-        throw new Error(
-          `Cannot receive exactly ${qty.toString()} pieces — "returning from Fleek" stock exists in whole batches that don't add up to that amount. ${available.toString()} is available by receiving the full batches found so far.`,
-        );
+      const queue = batches
+        .map((b) => ({ id: b.id, costLayerId: b.costLayerId, remaining: b.qty.minus(b.receivedQty) }))
+        .filter((b) => b.remaining.greaterThan(0));
+      const outstanding = sumDecimal(queue.map((b) => b.remaining));
+      if (totalRequested.greaterThan(outstanding)) {
+        throw new Error(`Only ${outstanding.toString()} of this line's returning pieces are still outstanding`);
       }
 
-      for (const state of toDrain) {
-        await gradeTransfer(
-          {
-            sourceCostLayerId: state.costLayerId,
-            splits: [{ gradeId: input.gradeId, binId: input.binId, quantity: state.onHandQty }],
-            actorUserId,
-            sourceState: "returning_from_fleek",
-            destinationState: "saleable",
-          },
-          tx,
-        );
+      const receivedByBatch = new Map<string, Decimal>();
+      for (const grade of input.grades) {
+        let need = new Decimal(grade.qty);
+        while (need.greaterThan(0)) {
+          const batch = queue[0]!;
+          const take = Decimal.min(need, batch.remaining);
+          await gradeTransfer(
+            {
+              sourceCostLayerId: batch.costLayerId,
+              splits: [{ gradeId: grade.gradeId, binId: grade.binId, quantity: take }],
+              actorUserId,
+              sourceState: "returning_from_fleek",
+              destinationState: "saleable",
+              allowPartialSource: true,
+            },
+            tx,
+          );
+          receivedByBatch.set(batch.id, (receivedByBatch.get(batch.id) ?? new Decimal(0)).plus(take));
+          batch.remaining = batch.remaining.minus(take);
+          need = need.minus(take);
+          if (batch.remaining.lessThanOrEqualTo(0)) queue.shift();
+        }
       }
 
-      const updatedQcLine = await tx.qcResultLine.update({
-        where: { id: qcLine.id },
-        data: { receivedBackQty: qcLine.receivedBackQty.plus(qty) },
-      });
-      results.push(updatedQcLine);
+      for (const [batchId, received] of receivedByBatch) {
+        const batch = batches.find((b) => b.id === batchId)!;
+        await tx.fleekReturnBatch.update({ where: { id: batchId }, data: { receivedQty: batch.receivedQty.plus(received) } });
+      }
     }
 
     await tx.auditEvent.create({
@@ -433,11 +434,16 @@ export async function receiveReturnedPieces(orderId: string, lines: ReceiveRetur
         action: "fleek_receive_returned_pieces",
         entityType: "SalesOrder",
         entityId: orderId,
-        afterJson: { lines: lines.map((l) => ({ orderLineId: l.orderLineId, qty: new Decimal(l.qty).toString() })) },
+        afterJson: {
+          lines: lines.map((l) => ({
+            orderLineId: l.orderLineId,
+            grades: l.grades.map((g) => ({ gradeId: g.gradeId, binId: g.binId, qty: new Decimal(g.qty).toString() })),
+          })),
+        },
       },
     });
 
-    return results;
+    return tx.fleekReturnBatch.findMany({ where: { orderId } });
   });
 }
 
@@ -716,6 +722,12 @@ export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decim
             },
             tx,
           );
+          // docs/07-fleek-flow-fixes.md Fix 1: these pieces never got a QC
+          // event, so without this they could never be received back —
+          // receiveReturnedPieces only ever looked at QcResultLine before.
+          await tx.fleekReturnBatch.create({
+            data: { orderId, orderLineId: line.id, costLayerId: sl.pickAllocation.costLayerId, qty: sl.quantity, source: "cancellation" },
+          });
         }
       }
     }

@@ -103,6 +103,7 @@ model Branch {
   qcResultLines         QcResultLine[]
   fleekPayouts          FleekPayout[]
   fleekPayoutLines      FleekPayoutLine[]
+  fleekReturnBatches    FleekReturnBatch[]
 }
 
 // ---------- Identity & access (Stage 1) ----------
@@ -728,18 +729,19 @@ model CostLayer {
   splitFromLayerId  String?
   createdAt         DateTime @default(now())
 
-  branch          Branch           @relation(fields: [branchId], references: [id])
-  lot             Lot              @relation(fields: [lotId], references: [id])
-  grade           Grade            @relation(fields: [gradeId], references: [id])
-  bin             Bin              @relation(fields: [binId], references: [id])
-  splitFrom       CostLayer?       @relation("CostLayerSplit", fields: [splitFromLayerId], references: [id])
-  splitInto       CostLayer[]      @relation("CostLayerSplit")
-  movements       StockMovement[]
-  stockStates     StockState[]
-  individualItems IndividualItem[]
-  reservations    Reservation[]
-  pickAllocations PickAllocation[]
-  returnLines     ReturnLine[]
+  branch             Branch             @relation(fields: [branchId], references: [id])
+  lot                Lot                @relation(fields: [lotId], references: [id])
+  grade              Grade              @relation(fields: [gradeId], references: [id])
+  bin                Bin                @relation(fields: [binId], references: [id])
+  splitFrom          CostLayer?         @relation("CostLayerSplit", fields: [splitFromLayerId], references: [id])
+  splitInto          CostLayer[]        @relation("CostLayerSplit")
+  movements          StockMovement[]
+  stockStates        StockState[]
+  individualItems    IndividualItem[]
+  reservations       Reservation[]
+  pickAllocations    PickAllocation[]
+  returnLines        ReturnLine[]
+  fleekReturnBatches FleekReturnBatch[]
 
   @@index([branchId, lotId, gradeId, binId])
 }
@@ -993,6 +995,7 @@ model SalesOrder {
   paymentAllocations PaymentAllocation[]
   qcResultLines      QcResultLine[]
   fleekPayoutLines   FleekPayoutLine[]
+  fleekReturnBatches FleekReturnBatch[]
 
   @@unique([branchId, orderNumber])
   @@index([branchId, channelId, externalOrderId]) // duplicate-order detection (screenshot flow, Stage 3)
@@ -1027,6 +1030,7 @@ model SalesOrderLine {
   returnRequestLines ReturnRequestLine[]
   cancellations      Cancellation[]
   qcResultLines      QcResultLine[]
+  fleekReturnBatches FleekReturnBatch[]
 
   @@index([branchId, bundleGroupId])
 }
@@ -1051,6 +1055,32 @@ model QcResultLine {
   orderLine SalesOrderLine @relation(fields: [orderLineId], references: [id])
 
   @@index([branchId])
+}
+
+// Per-order, per-cost-layer tracking of pieces coming back from Fleek — a QC
+// rejection or a cancellation after dispatch both create rows here
+// (docs/07-fleek-flow-fixes.md Fix 4), so receiveReturnedPieces can take
+// from this order's own batches only, in any quantity, across several
+// grades, instead of draining shared StockState rows by product across
+// every order in rigid whole-batch increments.
+model FleekReturnBatch {
+  id          String   @id @default(uuid())
+  branchId    String   @default("00000000-0000-0000-0000-000000000001")
+  orderId     String
+  orderLineId String
+  costLayerId String
+  qty         Decimal  @db.Decimal(18, 4)
+  receivedQty Decimal  @default(0) @db.Decimal(18, 4)
+  source      String // qc_rejection | cancellation
+  createdAt   DateTime @default(now())
+
+  branch    Branch         @relation(fields: [branchId], references: [id])
+  order     SalesOrder     @relation(fields: [orderId], references: [id])
+  orderLine SalesOrderLine @relation(fields: [orderLineId], references: [id])
+  costLayer CostLayer      @relation(fields: [costLayerId], references: [id])
+
+  @@index([branchId])
+  @@index([orderId, orderLineId])
 }
 
 // Derived per-line revenue when an order line is part of a bundle total price
