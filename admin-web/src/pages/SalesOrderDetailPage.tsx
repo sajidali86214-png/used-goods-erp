@@ -754,10 +754,17 @@ function FleekOrderPanel({
     setDispatchNotice(null);
     setBusy(true);
     try {
-      const { skipped } = await api.post<{ skipped: { lineId: string; reason: string }[] }>(`/sales/orders/${order.id}/fleek/dispatch`, {});
-      if (skipped.length > 0) {
+      const result = await api.post<{
+        order: { stage: string };
+        fulfilled: { lineId: string; quantity: string }[];
+        skipped: { lineId: string; reason: string }[];
+      }>(`/sales/orders/${order.id}/fleek/dispatch`, {});
+      if (result.skipped.length > 0) {
+        const reasons = result.skipped.map((s) => s.reason).join("; ");
         setDispatchNotice(
-          `Dispatched, but not everything could be shipped: ${skipped.map((s) => s.reason).join("; ")}. QC will only see what actually went out.`,
+          result.fulfilled.length > 0
+            ? `Dispatched what was available; the rest was cancelled: ${reasons}. QC will only see what actually went out.`
+            : `Nothing was available to ship, so the order was cancelled: ${reasons}.`,
         );
       }
       onChanged();

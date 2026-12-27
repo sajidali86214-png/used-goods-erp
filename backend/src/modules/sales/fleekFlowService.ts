@@ -133,9 +133,7 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
 /**
  * C2. Picks and dispatches whatever's available (reusing
  * autoFulfilAndDispatchOrder with skipLedgerPosting — revenue posts at QC,
- * not here). A line needing the detailed restricted-grade picker is
- * reported back in `skipped`, same as the function it reuses, rather than
- * failing the whole call — the lines that COULD dispatch still should.
+ * not here).
  *
  * autoFulfilAndDispatchOrder always runs its own fresh suggestAllocation ->
  * reserveStock pass; it doesn't know how to pick up an existing reservation.
@@ -146,12 +144,23 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
  * them is a no-op on the actual stock outcome — nothing else can claim the
  * same FIFO layer in between — it only means dispatch creates its own fresh
  * Reservation/Pick rows rather than reusing Accept's.
+ *
+ * docs/07-fleek-flow-fixes.md Fix 3, confirmed with the owner: a stock
+ * shortfall is not a hard block — we ship whatever's available and record a
+ * Cancellation for the missing quantity on that line. A line that's
+ * ambiguous for a different reason (a restricted grade requirement with
+ * more than one choice) still blocks the whole dispatch, since the stock
+ * genuinely exists and a human needs to use the Advanced picker rather than
+ * have the system guess or write it off.
  */
 export async function dispatchFleekOrder(orderId: string, actorUserId: string) {
   return runSerializable(async (tx) => {
     const order = await loadFleekOrder(orderId, tx);
 
-    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "accepted" }, data: { stage: "dispatched" } });
+    // Same-value CAS (Fix 2): claims exclusivity without assuming the final
+    // stage, since whether this ends at "dispatched" or "cancelled" depends
+    // on how much stock turns out to be available below.
+    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "accepted" }, data: { stage: "accepted" } });
     if (moved.count !== 1) {
       throw new Error(`Order ${order.orderNumber} is no longer at stage "accepted" — refresh the page`);
     }
@@ -165,8 +174,36 @@ export async function dispatchFleekOrder(orderId: string, actorUserId: string) {
 
     const { fulfilled, skipped } = await autoFulfilAndDispatchOrder(orderId, actorUserId, { skipLedgerPosting: true }, tx);
 
+    const pickerBlocked = skipped.filter((s) => s.reason.includes("needs the detailed picker"));
+    if (pickerBlocked.length > 0) {
+      const details = order.lines
+        .map((line) => {
+          const reason = skipped.find((s) => s.lineId === line.id)?.reason;
+          if (!reason) return null;
+          const available = fulfilled.find((f) => f.lineId === line.id)?.quantity ?? "0";
+          return `line ${line.id} (ordered ${line.quantity.toString()}, available ${available}): ${reason}`;
+        })
+        .filter((x): x is string => x !== null);
+      throw new Error(`Nothing could be dispatched: ${details.join("; ")} — use the Advanced picker for the restricted-grade line(s)`);
+    }
+
+    for (const line of order.lines) {
+      const reason = skipped.find((s) => s.lineId === line.id)?.reason;
+      if (!reason) continue;
+      const dispatchedQty = fulfilled.find((f) => f.lineId === line.id)?.quantity;
+      const shortfall = line.quantity.minus(dispatchedQty ? new Decimal(dispatchedQty) : new Decimal(0));
+      if (shortfall.lessThanOrEqualTo(0)) continue;
+      await tx.cancellation.create({
+        data: { orderLineId: line.id, qty: shortfall, reason: `Fleek dispatch shortfall: ${reason}` },
+      });
+    }
+
+    const totalDispatched = sumDecimal(fulfilled.map((f) => new Decimal(f.quantity)));
+    const finalStage: FleekStage = totalDispatched.greaterThan(0) ? "dispatched" : "cancelled";
+    await tx.salesOrder.update({ where: { id: orderId }, data: { stage: finalStage } });
+
     await tx.auditEvent.create({
-      data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped } },
+      data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped, stage: finalStage } },
     });
 
     const updated = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
