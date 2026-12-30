@@ -5,6 +5,7 @@ import { suggestAllocation, reserveStock } from "./reservationService.js";
 import { pickFromReservation } from "./pickingService.js";
 import { dispatchPickAllocation } from "./dispatchService.js";
 import { postSaleDispatch } from "../finance/ledgerService.js";
+import { recomputeOrderStage } from "./salesOrderService.js";
 
 /**
  * The admin UI's day-to-day workflow is the simple QC/payment/fulfilment
@@ -133,6 +134,11 @@ export async function autoFulfilAndDispatchOrder(
       skipped.push({ lineId: line.id, reason: `only ${fulfilledQty.toString()} of ${remaining.toString()} outstanding pieces had saleable stock` });
     }
   }
+
+  // docs/07-fleek-flow-fixes.md Fix 7: a no-op for a Fleek order (its own
+  // stage engine already owns `stage`) — for every other channel, this is
+  // the one place a dispatch can move its tab (e.g. accepted -> dispatched).
+  if (fulfilled.length > 0) await recomputeOrderStage(orderId);
 
   return { fulfilled, skipped };
 }

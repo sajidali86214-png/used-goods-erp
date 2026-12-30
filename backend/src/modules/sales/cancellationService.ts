@@ -4,6 +4,7 @@ import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
 import { totalDispatchedForPick, totalDispatchedForLine } from "./dispatchService.js";
 import { postCancellationFee } from "../finance/ledgerService.js";
+import { recomputeOrderStage } from "./salesOrderService.js";
 
 interface CancelInput {
   reservationId: string;
@@ -273,6 +274,10 @@ export async function cancelOrder(input: CancelOrderInput) {
       afterJson: { lines: lineResults, feeCancellationId, orderFullyCancelled: !anyDispatched },
     },
   });
+
+  // docs/07-fleek-flow-fixes.md Fix 7: a no-op for a Fleek order (never
+  // reaches this generic cancel path — it has its own cancelFleekOrder).
+  await recomputeOrderStage(order.id);
 
   return { lines: lineResults, orderFullyCancelled: !anyDispatched, feeCancellationId };
 }
