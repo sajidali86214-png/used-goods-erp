@@ -42,7 +42,8 @@ import {
   markDelivered,
   recordPostDeliveryRefund,
   listNeedsAttention,
-  autoCloseFleekOrders,
+  closeFleekOrder,
+  runFleekAutoCloseCron,
   markShippingReviewed,
 } from "./fleekFlowService.js";
 
@@ -258,6 +259,10 @@ const fleekRefundSchema = z.object({
   reason: z.string().min(1),
 });
 
+const closeFleekOrderSchema = z.object({
+  reason: z.string().min(1).optional(), // only a manager closing early needs one — see closeFleekOrder
+});
+
 export async function salesRoutes(app: FastifyInstance) {
   // One tab taxonomy for every channel (the owner's call — see deriveOrderTab):
   // a Fleek order's own stage IS the tab; every other channel's tab is kept
@@ -461,6 +466,13 @@ export async function salesRoutes(app: FastifyInstance) {
       const body = createOrderSchema.parse(request.body);
       const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: body.channelId } });
       const isFleek = channel.flowType === "fleek";
+
+      // docs/07-fleek-flow-fixes.md S2: Fleek's own id for the order is the
+      // only way to reconcile it against Fleek's dashboard/payouts later —
+      // every other channel can live without one.
+      if (isFleek && !body.externalOrderId) {
+        return reply.code(400).send({ error: "externalOrderId is required for a Fleek order" });
+      }
 
       const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
       let exchangeRateSnapshotId: string | undefined;
@@ -915,18 +927,41 @@ export async function salesRoutes(app: FastifyInstance) {
     },
   );
 
-  // Manual trigger for C9's close-eligibility check — same function as the
-  // (not-yet-scheduled) daily cron, scoped here to report on just this one
-  // order rather than every Fleek order at once.
+  // Manual trigger for C9's close-eligibility check, scoped to just this
+  // one order (docs/07-fleek-flow-fixes.md S1: this used to run
+  // autoCloseFleekOrders and silently close every other eligible order
+  // too). A manager can pass a reason to close before the refund window
+  // ends; an open refund or pieces still returning still block it.
   app.post(
     "/sales/orders/:id/fleek/close-now",
     { preHandler: requirePermission("order.dispatch") },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const { closed } = await autoCloseFleekOrders(request.authUser!.id);
-      return reply.send({ closed: closed.includes(id) });
+      const body = closeFleekOrderSchema.parse(request.body ?? {});
+      const result = await closeFleekOrder(id, request.authUser!.id, body.reason);
+      return reply.send(result);
     },
   );
+
+  // Triggered by Vercel Cron (see vercel.json's "crons" entry) once a day —
+  // there's no logged-in user on a cron request, so this checks
+  // CRON_SECRET directly instead of going through requirePermission.
+  // Header-only: no query-string fallback, so the secret never ends up in
+  // a URL (server access logs, browser history).
+  app.get("/sales/fleek/auto-close", async (request, reply) => {
+    const expected = process.env.CRON_SECRET;
+    if (!expected) {
+      return reply.code(500).send({ error: "CRON_SECRET is not configured" });
+    }
+    const header = request.headers.authorization;
+    const bearerToken = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
+    if (bearerToken !== expected) {
+      return reply.code(401).send({ error: "unauthorized" });
+    }
+
+    const results = await runFleekAutoCloseCron();
+    return reply.send({ results });
+  });
 
   // docs/07-fleek-flow-fixes.md Fix 6: acknowledges an over-estimate
   // shipping cost so it stops showing up in Needs attention.

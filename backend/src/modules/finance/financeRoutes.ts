@@ -219,10 +219,9 @@ export async function financeRoutes(app: FastifyInstance) {
 
   // Triggered by Vercel Cron (see vercel.json's "crons" entry) once a day —
   // there's no logged-in user on a cron request, so this checks CRON_SECRET
-  // directly instead of going through requirePermission. Accepts the secret
-  // either as a Bearer header (in case Vercel's own cron auth sends one) or
-  // as a query param (guaranteed to work since the cron path itself is ours
-  // to configure in vercel.json) — whichever arrives, if either.
+  // directly instead of going through requirePermission. Header-only: no
+  // query-string fallback, so the secret never ends up in a URL (server
+  // access logs, browser history) — docs/07-fleek-flow-fixes.md S1.
   app.get("/finance/exchange-rates/refresh-live", async (request, reply) => {
     const expected = process.env.CRON_SECRET;
     if (!expected) {
@@ -230,8 +229,7 @@ export async function financeRoutes(app: FastifyInstance) {
     }
     const header = request.headers.authorization;
     const bearerToken = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
-    const queryToken = (request.query as { secret?: string }).secret;
-    if (bearerToken !== expected && queryToken !== expected) {
+    if (bearerToken !== expected) {
       return reply.code(401).send({ error: "unauthorized" });
     }
 

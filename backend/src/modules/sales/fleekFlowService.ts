@@ -17,6 +17,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
+import { enterBranchContext } from "../../lib/branchContext.js";
 import { Decimal, sumDecimal, assertEqual } from "../../lib/money.js";
 import { autoReserveOrder, autoFulfilAndDispatchOrder } from "./fulfilmentAutomationService.js";
 import { totalDispatchedForLine } from "./dispatchService.js";
@@ -92,9 +93,18 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
     }
 
     const { subtotal: originalOrderValue } = computeOrderCostSummary(order);
-    const proposedPct = order.commissionType === "percentage" ? order.commissionValue : null;
-    const commissionPct = proposedPct ?? channel.defaultCommissionPct ?? new Decimal(0);
-    const commissionAmountLocked = commissionPct.dividedBy(100).times(originalOrderValue);
+    // docs/07-fleek-flow-fixes.md S3: a fixed commission used to be
+    // ignored entirely — commissionType === "fixed" fell through to the
+    // channel's default percentage instead of using commissionValue.
+    let commissionPct: Decimal;
+    let commissionAmountLocked: Decimal;
+    if (order.commissionType === "fixed") {
+      commissionPct = new Decimal(0);
+      commissionAmountLocked = order.commissionValue ?? new Decimal(0);
+    } else {
+      commissionPct = order.commissionType === "percentage" ? order.commissionValue! : (channel.defaultCommissionPct ?? new Decimal(0));
+      commissionAmountLocked = commissionPct.dividedBy(100).times(originalOrderValue);
+    }
 
     const result = await tx.salesOrder.update({
       where: { id: order.id },
@@ -934,6 +944,20 @@ export async function recordPostDeliveryRefund(
     assertStage(order, "delivered");
 
     const amountGbp = new Decimal(params.amountGbp);
+
+    // docs/07-fleek-flow-fixes.md S5: a refund can never promise back more
+    // than what the order is actually worth — the kept value, less
+    // whatever's already been refunded against it.
+    const keptValue = await computeOrderSettlementExpectedGbp(tx, orderId);
+    const existingRefunds = await tx.refund.findMany({ where: { orderId } });
+    const alreadyRefunded = sumDecimal(existingRefunds.map((r) => r.amount));
+    const remaining = keptValue.minus(alreadyRefunded);
+    if (amountGbp.greaterThan(remaining)) {
+      throw new Error(
+        `Refund of £${amountGbp.toString()} exceeds the £${remaining.toString()} still refundable (kept value £${keptValue.toString()} minus £${alreadyRefunded.toString()} already refunded)`,
+      );
+    }
+
     const refund = await createRefund({ orderId, amount: amountGbp, currencyId: order.currencyId, settledBy: "fleek_deduction" }, tx);
 
     const pkr = await pkrCurrency(tx);
@@ -997,10 +1021,37 @@ export async function recordPostDeliveryRefund(
 
 /**
  * C9. A delivered order with no open refund and no pieces still returning
- * closes on its own once deliveredAt + refundWindowDays has passed. Called
- * by the daily cron (route) and by a manual "Close now" button (same
- * function, no special-casing).
+ * closes on its own once deliveredAt + refundWindowDays has passed. Shared
+ * by the daily cron (autoCloseFleekOrders) and the single-order
+ * closeFleekOrder — same checks either way, so an order that isn't
+ * actually eligible can never close through either path.
+ *
+ * docs/07-fleek-flow-fixes.md Fix 1/4 replaced the old per-piece
+ * QcResultLine.receivedBackQty tracking with per-order FleekReturnBatch
+ * rows — that field is never written anymore, so "still returning" is
+ * checked against the batches instead.
  */
+async function fleekCloseEligibility(
+  order: { id: string; deliveredAt: Date | null },
+  channel: { refundWindowDays: number },
+  options?: { bypassWindow?: boolean },
+): Promise<{ eligible: boolean; reason?: string }> {
+  if (!order.deliveredAt) return { eligible: false, reason: "order has not been marked delivered" };
+  if (!options?.bypassWindow) {
+    const closeAfter = new Date(order.deliveredAt.getTime() + channel.refundWindowDays * 24 * 60 * 60 * 1000);
+    if (closeAfter > new Date()) return { eligible: false, reason: "the refund window has not ended yet" };
+  }
+
+  const openRefund = await prisma.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
+  if (openRefund) return { eligible: false, reason: "the order has an open refund" };
+
+  const returnBatches = await prisma.fleekReturnBatch.findMany({ where: { orderId: order.id } });
+  const stillReturning = returnBatches.some((b) => b.qty.minus(b.receivedQty).greaterThan(0));
+  if (stillReturning) return { eligible: false, reason: "pieces are still being returned" };
+
+  return { eligible: true };
+}
+
 export async function autoCloseFleekOrders(actorUserId: string) {
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);
@@ -1013,25 +1064,68 @@ export async function autoCloseFleekOrders(actorUserId: string) {
   const closed: string[] = [];
   for (const order of candidates) {
     const channel = fleekChannels.find((c) => c.id === order.channelId)!;
-    const deliveredAt = order.deliveredAt!;
-    const closeAfter = new Date(deliveredAt.getTime() + channel.refundWindowDays * 24 * 60 * 60 * 1000);
-    if (closeAfter > new Date()) continue;
-
-    const openRefund = await prisma.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
-    if (openRefund) continue;
-
-    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-    const stillReturning = qcLines.some((l) => l.rejectedQty.greaterThan(l.receivedBackQty));
-    if (stillReturning) continue;
+    const eligibility = await fleekCloseEligibility(order, channel);
+    if (!eligibility.eligible) continue;
 
     await prisma.salesOrder.update({ where: { id: order.id }, data: { stage: "closed", closedAt: new Date() } });
     await prisma.auditEvent.create({
-      data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: deliveredAt.toISOString() } },
+      data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: order.deliveredAt!.toISOString() } },
     });
     closed.push(order.id);
   }
 
   return { closed };
+}
+
+/**
+ * Single-order close — the "Close now" button. Same eligibility checks as
+ * the cron (docs/07-fleek-flow-fixes.md S1: this used to call
+ * autoCloseFleekOrders and silently close every other eligible order too).
+ * A manager can close before the refund window ends by passing a reason,
+ * which bypasses only the window check — an open refund or pieces still
+ * returning still block it.
+ */
+export async function closeFleekOrder(orderId: string, actorUserId: string, managerOverrideReason?: string) {
+  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
+  const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
+  if (channel.flowType !== "fleek") throw new Error("This is not a Fleek order");
+  if (order.stage !== "delivered") throw new Error(`Cannot close: order is at stage "${order.stage}", not "delivered"`);
+
+  const eligibility = await fleekCloseEligibility(order, channel, { bypassWindow: !!managerOverrideReason });
+  if (!eligibility.eligible) throw new Error(`Cannot close: ${eligibility.reason}`);
+
+  await prisma.salesOrder.update({ where: { id: order.id }, data: { stage: "closed", closedAt: new Date() } });
+  await prisma.auditEvent.create({
+    data: {
+      actorUserId,
+      action: managerOverrideReason ? "fleek_manual_close_early" : "fleek_close",
+      entityType: "SalesOrder",
+      entityId: order.id,
+      reason: managerOverrideReason,
+      afterJson: { deliveredAt: order.deliveredAt!.toISOString() },
+    },
+  });
+  return { closed: true };
+}
+
+/**
+ * S1. The daily cron entry point (see vercel.json's "crons" and the
+ * CRON_SECRET-gated route) — runs autoCloseFleekOrders once per active
+ * branch. An AuditEvent needs a real actorUserId, so each branch's own
+ * oldest user stands in for "the system" the same way a one-off backfill
+ * script would.
+ */
+export async function runFleekAutoCloseCron() {
+  const branches = await prisma.branch.findMany({ where: { isActive: true } });
+  const results: { branchId: string; closed: string[] }[] = [];
+  for (const branch of branches) {
+    enterBranchContext({ branchId: branch.id });
+    const actor = await prisma.user.findFirst({ orderBy: { createdAt: "asc" } });
+    if (!actor) continue;
+    const { closed } = await autoCloseFleekOrders(actor.id);
+    results.push({ branchId: branch.id, closed });
+  }
+  return results;
 }
 
 const NEEDS_ATTENTION_DEFAULTS = {

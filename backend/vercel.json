@@ -10,6 +10,10 @@
     {
       "path": "/finance/exchange-rates/refresh-live",
       "schedule": "0 2 * * *"
+    },
+    {
+      "path": "/sales/fleek/auto-close",
+      "schedule": "0 3 * * *"
     }
   ]
 }

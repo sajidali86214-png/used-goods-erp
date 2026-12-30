@@ -776,18 +776,27 @@ function FleekOrderPanel({
     }
   }
 
-  async function handleCloseNow() {
+  async function handleCloseNow(reason?: string) {
     setError(null);
     setBusy(true);
     try {
-      const { closed } = await api.post<{ closed: boolean }>(`/sales/orders/${order.id}/fleek/close-now`, {});
-      setCloseNowNotice(closed ? "Closed." : "Not eligible to close yet (open refund, pieces still returning, or inside the refund window).");
-      if (closed) onChanged();
+      await api.post(`/sales/orders/${order.id}/fleek/close-now`, reason ? { reason } : {});
+      setCloseNowNotice("Closed.");
+      onChanged();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not check close-eligibility");
+      if (err instanceof ApiError && err.status === 422) {
+        setCloseNowNotice(err.message);
+      } else {
+        setError(err instanceof ApiError ? err.message : "Could not close this order");
+      }
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleCloseEarly() {
+    const reason = window.prompt("This order's refund window hasn't ended yet. Enter a reason to close it early:");
+    if (reason && reason.trim()) void handleCloseNow(reason.trim());
   }
 
   async function handleMarkShippingReviewed() {
@@ -872,8 +881,11 @@ function FleekOrderPanel({
           {order.stage === "delivered" && (
             <>
               {canRefund && <button onClick={() => setDialog("refund")}>Add refund</button>}
-              <button className="secondary" disabled={busy} onClick={handleCloseNow}>
-                {busy ? "Checking..." : "Close now"}
+              <button className="secondary" disabled={busy} onClick={() => handleCloseNow()}>
+                {busy ? "Closing..." : "Close now"}
+              </button>
+              <button className="secondary" disabled={busy} onClick={handleCloseEarly}>
+                Close early (manager)…
               </button>
             </>
           )}
