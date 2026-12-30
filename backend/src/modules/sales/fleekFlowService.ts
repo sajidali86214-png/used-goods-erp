@@ -1035,17 +1035,19 @@ async function fleekCloseEligibility(
   order: { id: string; deliveredAt: Date | null },
   channel: { refundWindowDays: number },
   options?: { bypassWindow?: boolean },
+  tx?: Prisma.TransactionClient,
 ): Promise<{ eligible: boolean; reason?: string }> {
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
   if (!order.deliveredAt) return { eligible: false, reason: "order has not been marked delivered" };
   if (!options?.bypassWindow) {
     const closeAfter = new Date(order.deliveredAt.getTime() + channel.refundWindowDays * 24 * 60 * 60 * 1000);
     if (closeAfter > new Date()) return { eligible: false, reason: "the refund window has not ended yet" };
   }
 
-  const openRefund = await prisma.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
+  const openRefund = await db.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
   if (openRefund) return { eligible: false, reason: "the order has an open refund" };
 
-  const returnBatches = await prisma.fleekReturnBatch.findMany({ where: { orderId: order.id } });
+  const returnBatches = await db.fleekReturnBatch.findMany({ where: { orderId: order.id } });
   const stillReturning = returnBatches.some((b) => b.qty.minus(b.receivedQty).greaterThan(0));
   if (stillReturning) return { eligible: false, reason: "pieces are still being returned" };
 
@@ -1064,14 +1066,21 @@ export async function autoCloseFleekOrders(actorUserId: string) {
   const closed: string[] = [];
   for (const order of candidates) {
     const channel = fleekChannels.find((c) => c.id === order.channelId)!;
-    const eligibility = await fleekCloseEligibility(order, channel);
-    if (!eligibility.eligible) continue;
-
-    await prisma.salesOrder.update({ where: { id: order.id }, data: { stage: "closed", closedAt: new Date() } });
-    await prisma.auditEvent.create({
-      data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: order.deliveredAt!.toISOString() } },
+    // ponytail-review finding: wrapped in its own transaction with a
+    // same-value CAS guard, same as every other Fleek mutation (Fix 2) —
+    // without it, this cron and a concurrent manual "Close now" could both
+    // pass eligibility on the same order and both write.
+    const didClose = await runSerializable(async (tx) => {
+      const eligibility = await fleekCloseEligibility(order, channel, undefined, tx);
+      if (!eligibility.eligible) return false;
+      const moved = await tx.salesOrder.updateMany({ where: { id: order.id, stage: "delivered" }, data: { stage: "closed", closedAt: new Date() } });
+      if (moved.count !== 1) return false;
+      await tx.auditEvent.create({
+        data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: order.deliveredAt!.toISOString() } },
+      });
+      return true;
     });
-    closed.push(order.id);
+    if (didClose) closed.push(order.id);
   }
 
   return { closed };
@@ -1086,26 +1095,33 @@ export async function autoCloseFleekOrders(actorUserId: string) {
  * returning still block it.
  */
 export async function closeFleekOrder(orderId: string, actorUserId: string, managerOverrideReason?: string) {
-  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
-  const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
-  if (channel.flowType !== "fleek") throw new Error("This is not a Fleek order");
-  if (order.stage !== "delivered") throw new Error(`Cannot close: order is at stage "${order.stage}", not "delivered"`);
+  return runSerializable(async (tx) => {
+    const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
+    const channel = await tx.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
+    if (channel.flowType !== "fleek") throw new Error("This is not a Fleek order");
+    if (order.stage !== "delivered") throw new Error(`Cannot close: order is at stage "${order.stage}", not "delivered"`);
 
-  const eligibility = await fleekCloseEligibility(order, channel, { bypassWindow: !!managerOverrideReason });
-  if (!eligibility.eligible) throw new Error(`Cannot close: ${eligibility.reason}`);
+    const eligibility = await fleekCloseEligibility(order, channel, { bypassWindow: !!managerOverrideReason }, tx);
+    if (!eligibility.eligible) throw new Error(`Cannot close: ${eligibility.reason}`);
 
-  await prisma.salesOrder.update({ where: { id: order.id }, data: { stage: "closed", closedAt: new Date() } });
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: managerOverrideReason ? "fleek_manual_close_early" : "fleek_close",
-      entityType: "SalesOrder",
-      entityId: order.id,
-      reason: managerOverrideReason,
-      afterJson: { deliveredAt: order.deliveredAt!.toISOString() },
-    },
+    // Same-value CAS (Fix 2's pattern): a concurrent second close on this
+    // same order sees count !== 1 and fails instead of double-closing.
+    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "delivered" }, data: { stage: "closed", closedAt: new Date() } });
+    if (moved.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "delivered" — refresh the page`);
+    }
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: managerOverrideReason ? "fleek_manual_close_early" : "fleek_close",
+        entityType: "SalesOrder",
+        entityId: order.id,
+        reason: managerOverrideReason,
+        afterJson: { deliveredAt: order.deliveredAt!.toISOString() },
+      },
+    });
+    return { closed: true };
   });
-  return { closed: true };
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   updateOrderStatus,
   setOrderExchangeRate,
   attachDerivedStatus,
+  recomputeOrderStage,
   type OrderTab,
 } from "./salesOrderService.js";
 import { lockExchangeRate } from "../finance/currencyService.js";
@@ -749,6 +750,12 @@ export async function salesRoutes(app: FastifyInstance) {
       // autoFulfilAndDispatchOrder deliberately leaves alone; without this it
       // would silently repeat the "no transaction showing in accounts" bug.
       await postSaleDispatch(result.shipmentLine.id, request.authUser!.id);
+      // docs/07-fleek-flow-fixes.md Fix 7 ponytail-review finding: this route
+      // is the other place (besides autoFulfilAndDispatchOrder) a dispatch
+      // can happen, so it needs the same stage resync — otherwise an order
+      // dispatched through the manual picker never moves off its old tab.
+      const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: result.shipmentLine.orderLineId } });
+      await recomputeOrderStage(orderLine.orderId);
       return reply.code(201).send(result);
     },
   );
