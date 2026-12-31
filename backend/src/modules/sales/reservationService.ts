@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
 import { prisma } from "../../lib/prisma.js";
@@ -16,14 +17,18 @@ export interface AllocationCandidate {
  * provisional until picking confirms it. Returns less than `quantity` worth
  * of candidates if stock is insufficient (partial availability, not an error).
  */
-export async function suggestAllocation(params: {
-  productId: string;
-  quantity: Decimal | number;
-  allowedGradeIds?: string[];
-}): Promise<{ candidates: AllocationCandidate[]; fulfilledQty: Decimal }> {
+export async function suggestAllocation(
+  params: {
+    productId: string;
+    quantity: Decimal | number;
+    allowedGradeIds?: string[];
+  },
+  tx?: Prisma.TransactionClient,
+): Promise<{ candidates: AllocationCandidate[]; fulfilledQty: Decimal }> {
   const target = new Decimal(params.quantity);
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
 
-  const saleableStates = await prisma.stockState.findMany({
+  const saleableStates = await db.stockState.findMany({
     where: {
       productId: params.productId,
       state: "saleable",
@@ -69,8 +74,8 @@ interface ReserveInput {
  * (acceptance test #7) — one commits, the other gets a serialization
  * failure from `runSerializable` and is told there wasn't enough stock.
  */
-export async function reserveStock(input: ReserveInput) {
-  return runSerializable(async (tx) => {
+export async function reserveStock(input: ReserveInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
 
     const costLayer = await tx.costLayer.findUniqueOrThrow({
@@ -118,12 +123,13 @@ export async function reserveStock(input: ReserveInput) {
     });
 
     return reservation;
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 /** Releases a reservation (cancellation, or reallocation during picking) back to availability. */
-export async function releaseReservation(reservationId: string) {
-  return runSerializable(async (tx) => {
+export async function releaseReservation(reservationId: string, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const reservation = await tx.reservation.findUniqueOrThrow({ where: { id: reservationId } });
     if (reservation.status === "released") {
       return reservation;
@@ -155,7 +161,8 @@ export async function releaseReservation(reservationId: string) {
     });
 
     return tx.reservation.update({ where: { id: reservationId }, data: { status: "released" } });
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 /** Sum of active (non-released) reservation quantity for an order line. */

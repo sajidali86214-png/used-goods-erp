@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
 
@@ -21,8 +22,8 @@ interface PickInput {
  *   StockState(picking) — this is still on-hand, just no longer available
  *   (spec section 3.4: dispatch, not picking, reduces warehouse stock).
  */
-export async function pickFromReservation(input: PickInput) {
-  return runSerializable(async (tx) => {
+export async function pickFromReservation(input: PickInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
 
     const line = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
@@ -177,5 +178,6 @@ export async function pickFromReservation(input: PickInput) {
         pickerUserId: input.pickerUserId,
       },
     });
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }

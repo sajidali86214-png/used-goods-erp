@@ -1,14 +1,19 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal, sumDecimal } from "../../lib/money.js";
 
-export async function createRefund(params: {
-  orderId: string;
-  returnRequestId?: string;
-  amount: Decimal | number;
-  currencyId: string;
-  settledBy?: "bank" | "fleek_deduction";
-}) {
-  return prisma.refund.create({
+export async function createRefund(
+  params: {
+    orderId: string;
+    returnRequestId?: string;
+    amount: Decimal | number;
+    currencyId: string;
+    settledBy?: "bank" | "fleek_deduction";
+  },
+  tx?: Prisma.TransactionClient,
+) {
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
+  return db.refund.create({
     data: {
       orderId: params.orderId,
       returnRequestId: params.returnRequestId,

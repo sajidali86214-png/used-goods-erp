@@ -55,6 +55,14 @@ interface QcResultLineData {
   rejectedQty: string;
   receivedBackQty: string;
 }
+interface FleekReturnBatchData {
+  id: string;
+  orderLineId: string;
+  costLayerId: string;
+  qty: string;
+  receivedQty: string;
+  source: "qc_rejection" | "cancellation";
+}
 interface Shipment {
   id: string;
   courier: string | null;
@@ -107,11 +115,13 @@ interface OrderDetail {
   commissionAmountLocked: string | null;
   estimatedShipping: string | null;
   actualShipping: string | null;
+  shippingReviewedAt: string | null;
   qcResult: "all_approved" | "partly_approved" | "rejected" | null;
   deliveredAt: string | null;
   closedAt: string | null;
   legacy: boolean;
   qcResultLines: QcResultLineData[];
+  fleekReturnBatches: FleekReturnBatchData[];
   channelFlowType: string | null;
   channelLabel: string | null;
 }
@@ -436,6 +446,9 @@ export function SalesOrderDetailPage() {
         const picked = alreadyPicked(line);
         const remaining = Number(line.quantity) - picked;
         const qcLine = o.qcResultLines.find((q) => q.orderLineId === line.id);
+        const lineOutstanding = o.fleekReturnBatches
+          .filter((b) => b.orderLineId === line.id)
+          .reduce((sum, b) => sum + (Number(b.qty) - Number(b.receivedQty)), 0);
         const manualActions = (
           <>
             {remaining > 0 && has("order.create") && line.gradeRequirementType === "none" && (
@@ -520,9 +533,10 @@ export function SalesOrderDetailPage() {
             {isFleek && qcLine && (
               <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 QC: dispatched {Number(qcLine.dispatchedQty)} · kept {Number(qcLine.keptQty)} · rejected {Number(qcLine.rejectedQty)}
-                {Number(qcLine.rejectedQty) > Number(qcLine.receivedBackQty) &&
-                  ` (${Number(qcLine.rejectedQty) - Number(qcLine.receivedBackQty)} still returning)`}
               </p>
+            )}
+            {isFleek && lineOutstanding > 0 && (
+              <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{lineOutstanding} piece(s) still returning</p>
             )}
 
             {isFleek
@@ -741,10 +755,17 @@ function FleekOrderPanel({
     setDispatchNotice(null);
     setBusy(true);
     try {
-      const { skipped } = await api.post<{ skipped: { lineId: string; reason: string }[] }>(`/sales/orders/${order.id}/fleek/dispatch`, {});
-      if (skipped.length > 0) {
+      const result = await api.post<{
+        order: { stage: string };
+        fulfilled: { lineId: string; quantity: string }[];
+        skipped: { lineId: string; reason: string }[];
+      }>(`/sales/orders/${order.id}/fleek/dispatch`, {});
+      if (result.skipped.length > 0) {
+        const reasons = result.skipped.map((s) => s.reason).join("; ");
         setDispatchNotice(
-          `Dispatched, but not everything could be shipped: ${skipped.map((s) => s.reason).join("; ")}. QC will only see what actually went out.`,
+          result.fulfilled.length > 0
+            ? `Dispatched what was available; the rest was cancelled: ${reasons}. QC will only see what actually went out.`
+            : `Nothing was available to ship, so the order was cancelled: ${reasons}.`,
         );
       }
       onChanged();
@@ -755,15 +776,37 @@ function FleekOrderPanel({
     }
   }
 
-  async function handleCloseNow() {
+  async function handleCloseNow(reason?: string) {
     setError(null);
     setBusy(true);
     try {
-      const { closed } = await api.post<{ closed: boolean }>(`/sales/orders/${order.id}/fleek/close-now`, {});
-      setCloseNowNotice(closed ? "Closed." : "Not eligible to close yet (open refund, pieces still returning, or inside the refund window).");
-      if (closed) onChanged();
+      await api.post(`/sales/orders/${order.id}/fleek/close-now`, reason ? { reason } : {});
+      setCloseNowNotice("Closed.");
+      onChanged();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Could not check close-eligibility");
+      if (err instanceof ApiError && err.status === 422) {
+        setCloseNowNotice(err.message);
+      } else {
+        setError(err instanceof ApiError ? err.message : "Could not close this order");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleCloseEarly() {
+    const reason = window.prompt("This order's refund window hasn't ended yet. Enter a reason to close it early:");
+    if (reason && reason.trim()) void handleCloseNow(reason.trim());
+  }
+
+  async function handleMarkShippingReviewed() {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.post(`/sales/orders/${order.id}/fleek/shipping-reviewed`, {});
+      onChanged();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not mark this reviewed");
     } finally {
       setBusy(false);
     }
@@ -805,6 +848,15 @@ function FleekOrderPanel({
             {" "}
             · Est. shipping £{Number(order.estimatedShipping ?? 0).toLocaleString()}
             {order.actualShipping !== null && ` · Actual shipping £${Number(order.actualShipping).toLocaleString()}`}
+            {order.actualShipping !== null &&
+              order.estimatedShipping !== null &&
+              Number(order.actualShipping) > Number(order.estimatedShipping) &&
+              !order.shippingReviewedAt &&
+              canAct && (
+                <button className="secondary" style={{ marginLeft: 8 }} disabled={busy} onClick={handleMarkShippingReviewed}>
+                  Mark shipping reviewed
+                </button>
+              )}
           </>
         )}
         {order.bundleType === "direct" && " · Direct bundle — shipping never posts to our books"}
@@ -829,8 +881,11 @@ function FleekOrderPanel({
           {order.stage === "delivered" && (
             <>
               {canRefund && <button onClick={() => setDialog("refund")}>Add refund</button>}
-              <button className="secondary" disabled={busy} onClick={handleCloseNow}>
-                {busy ? "Checking..." : "Close now"}
+              <button className="secondary" disabled={busy} onClick={() => handleCloseNow()}>
+                {busy ? "Closing..." : "Close now"}
+              </button>
+              <button className="secondary" disabled={busy} onClick={handleCloseEarly}>
+                Close early (manager)…
               </button>
             </>
           )}
@@ -842,9 +897,9 @@ function FleekOrderPanel({
         </div>
       )}
 
-      {order.qcResultLines.some((l) => Number(l.rejectedQty) > Number(l.receivedBackQty)) && (
+      {order.fleekReturnBatches.some((b) => Number(b.qty) > Number(b.receivedQty)) && (
         <div style={{ marginTop: 8 }}>
-          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>Some rejected pieces haven't been received back yet.</p>
+          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>Some pieces returning from Fleek haven't been received back yet.</p>
           {canAct && <button className="secondary" onClick={() => setDialog("returned")}>Receive returned pieces…</button>}
         </div>
       )}
@@ -1097,6 +1152,12 @@ function FleekCancelDialog({
   );
 }
 
+interface GradeRow {
+  qty: string;
+  gradeId: string;
+  binId: string;
+}
+
 function FleekReturnedPiecesDialog({
   order,
   busy,
@@ -1105,81 +1166,108 @@ function FleekReturnedPiecesDialog({
 }: {
   order: OrderDetail;
   busy: boolean;
-  onSubmit: (lines: { orderLineId: string; qty: number; gradeId: string; binId: string }[]) => void;
+  onSubmit: (lines: { orderLineId: string; grades: { gradeId: string; binId: string; qty: number }[] }[]) => void;
   onClose: () => void;
 }) {
   const grades = useFetch<Grade[]>("/settings/grades");
   const bins = useFetch<Bin[]>("/settings/bins");
-  const outstanding = order.qcResultLines
-    .filter((l) => Number(l.rejectedQty) > Number(l.receivedBackQty))
-    .map((l) => ({ ...l, line: order.lines.find((ol) => ol.id === l.orderLineId)!, remaining: Number(l.rejectedQty) - Number(l.receivedBackQty) }));
-  const [qty, setQty] = useState<Record<string, string>>(Object.fromEntries(outstanding.map((o) => [o.orderLineId, String(o.remaining)])));
-  const [gradeId, setGradeId] = useState<Record<string, string>>({});
-  const [binId, setBinId] = useState<Record<string, string>>({});
+  // Several batches (a QC rejection, a cancellation-after-dispatch) can
+  // outstand on the same line at once — this dialog only needs the total
+  // still outstanding per line; receiveReturnedPieces itself works out
+  // which batch(es) to drain.
+  const outstanding = order.lines
+    .map((line) => ({
+      line,
+      remaining: order.fleekReturnBatches
+        .filter((b) => b.orderLineId === line.id)
+        .reduce((sum, b) => sum + (Number(b.qty) - Number(b.receivedQty)), 0),
+    }))
+    .filter((o) => o.remaining > 0);
+  const [rows, setRows] = useState<Record<string, GradeRow[]>>(
+    Object.fromEntries(outstanding.map((o) => [o.line.id, [{ qty: String(o.remaining), gradeId: "", binId: "" }]])),
+  );
+
+  function updateRow(lineId: string, index: number, patch: Partial<GradeRow>) {
+    setRows((v) => ({
+      ...v,
+      [lineId]: v[lineId]!.map((r, i) => (i === index ? { ...r, ...patch } : r)),
+    }));
+  }
+  function addRow(lineId: string) {
+    setRows((v) => ({ ...v, [lineId]: [...v[lineId]!, { qty: "", gradeId: "", binId: "" }] }));
+  }
+
+  const lines = outstanding
+    .map((o) => ({
+      orderLineId: o.line.id,
+      grades: (rows[o.line.id] ?? [])
+        .filter((r) => Number(r.qty) > 0)
+        .map((r) => ({ gradeId: r.gradeId, binId: r.binId, qty: Number(r.qty) })),
+    }))
+    .filter((l) => l.grades.length > 0);
+  const hasIncompleteRow = outstanding.some((o) =>
+    (rows[o.line.id] ?? []).some((r) => Number(r.qty) > 0 && (!r.gradeId || !r.binId)),
+  );
 
   return (
     <div className="panel" style={{ marginTop: 12 }}>
       <h4 style={{ marginTop: 0 }}>Receive returned pieces</h4>
-      <table>
-        <thead>
-          <tr>
-            <th>Line</th>
-            <th>Remaining</th>
-            <th>Qty now</th>
-            <th>Grade</th>
-            <th>Bin</th>
-          </tr>
-        </thead>
-        <tbody>
-          {outstanding.map((o) => (
-            <tr key={o.orderLineId}>
-              <td>{o.line.product.skuCode}</td>
-              <td>{o.remaining}</td>
-              <td>
-                <input
-                  type="number"
-                  style={{ width: 70 }}
-                  min={0}
-                  max={o.remaining}
-                  value={qty[o.orderLineId] ?? ""}
-                  onChange={(e) => setQty((v) => ({ ...v, [o.orderLineId]: e.target.value }))}
-                />
-              </td>
-              <td>
-                <select value={gradeId[o.orderLineId] ?? ""} onChange={(e) => setGradeId((v) => ({ ...v, [o.orderLineId]: e.target.value }))}>
-                  <option value="">Select...</option>
-                  {grades.data?.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.code}
-                    </option>
-                  ))}
-                </select>
-              </td>
-              <td>
-                <select value={binId[o.orderLineId] ?? ""} onChange={(e) => setBinId((v) => ({ ...v, [o.orderLineId]: e.target.value }))}>
-                  <option value="">Select...</option>
-                  {bins.data?.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.code}
-                    </option>
-                  ))}
-                </select>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      {outstanding.map((o) => (
+        <div key={o.line.id} style={{ marginBottom: 12 }}>
+          <p style={{ marginBottom: 4 }}>
+            {o.line.product.skuCode} — {o.remaining} outstanding
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th>Qty</th>
+                <th>Grade</th>
+                <th>Bin</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(rows[o.line.id] ?? []).map((row, i) => (
+                <tr key={i}>
+                  <td>
+                    <input
+                      type="number"
+                      style={{ width: 70 }}
+                      min={0}
+                      value={row.qty}
+                      onChange={(e) => updateRow(o.line.id, i, { qty: e.target.value })}
+                    />
+                  </td>
+                  <td>
+                    <select value={row.gradeId} onChange={(e) => updateRow(o.line.id, i, { gradeId: e.target.value })}>
+                      <option value="">Select...</option>
+                      {grades.data?.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.code}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <select value={row.binId} onChange={(e) => updateRow(o.line.id, i, { binId: e.target.value })}>
+                      <option value="">Select...</option>
+                      {bins.data?.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.code}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <button type="button" className="secondary" style={{ fontSize: 12, marginTop: 4 }} onClick={() => addRow(o.line.id)}>
+            + another grade
+          </button>
+        </div>
+      ))}
       <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-        <button
-          disabled={busy || outstanding.some((o) => Number(qty[o.orderLineId]) > 0 && (!gradeId[o.orderLineId] || !binId[o.orderLineId]))}
-          onClick={() =>
-            onSubmit(
-              outstanding
-                .filter((o) => Number(qty[o.orderLineId]) > 0)
-                .map((o) => ({ orderLineId: o.orderLineId, qty: Number(qty[o.orderLineId]), gradeId: gradeId[o.orderLineId], binId: binId[o.orderLineId] })),
-            )
-          }
-        >
+        <button disabled={busy || hasIncompleteRow || lines.length === 0} onClick={() => onSubmit(lines)}>
           {busy ? "Saving..." : "Receive"}
         </button>
         <button type="button" className="secondary" onClick={onClose}>

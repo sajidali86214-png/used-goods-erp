@@ -584,3 +584,22 @@ export async function deriveOrderTab(order: OrderForDerivedStatus & { stage: str
       return "closed";
   }
 }
+
+/**
+ * docs/07-fleek-flow-fixes.md Fix 7: keeps SalesOrder.stage up to date for
+ * every order, not only Fleek ones (which fleekFlowService.ts already owns
+ * outright — this is a no-op for those), so the order list can filter and
+ * paginate in the database instead of re-deriving every order's tab on
+ * every page view. Call this after any event that can change a non-Fleek
+ * order's tab: a dispatch, or a cancellation.
+ */
+export async function recomputeOrderStage(orderId: string): Promise<void> {
+  const order = await prisma.salesOrder.findUnique({ where: { id: orderId }, include: { lines: true } });
+  if (!order) return;
+  const channel = await prisma.salesChannel.findUnique({ where: { id: order.channelId } });
+  if (channel?.flowType === "fleek") return; // fleekFlowService.ts is the sole writer of `stage` for these
+  const tab = await deriveOrderTab(order, channel?.flowType ?? "simple");
+  if (tab !== order.stage) {
+    await prisma.salesOrder.update({ where: { id: orderId }, data: { stage: tab } });
+  }
+}

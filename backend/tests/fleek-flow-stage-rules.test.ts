@@ -14,6 +14,7 @@ import {
   cancelFleekOrder,
   markDelivered,
   autoCloseFleekOrders,
+  recordPostDeliveryRefund,
 } from "../src/modules/sales/fleekFlowService.js";
 
 afterAll(async () => {
@@ -137,13 +138,13 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
   it("rejects QC on an order still at 'accepted' (not yet dispatched) with a clear stage error", async () => {
     const { order, user } = await setupAcceptedOrder({ quantity: 1, unitPrice: 20, rate: 375 });
     const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
-    await expect(recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 1 }], user.id)).rejects.toThrow(/not "dispatched"/);
+    await expect(recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 1 }], user.id)).rejects.toThrow(/no longer at stage "dispatched"/);
   });
 
   it("rejects dispatching the same order twice", async () => {
     const { order, user } = await setupAcceptedOrder({ quantity: 1, unitPrice: 20, rate: 375 });
     await dispatchFleekOrder(order.id, user.id);
-    await expect(dispatchFleekOrder(order.id, user.id)).rejects.toThrow(/not "accepted"/);
+    await expect(dispatchFleekOrder(order.id, user.id)).rejects.toThrow(/no longer at stage "accepted"/);
   });
 
   it("auto-closes a delivered order past its refund window with nothing open, but not one with a pending refund", async () => {
@@ -236,8 +237,8 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
     });
     expect(returningBefore.length).toBe(2); // two separate batches, one per cost layer
 
-    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[0]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
-    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: returningBefore[1]!.onHandQty.toNumber(), gradeId: gradeA.id, binId: bin.id }], user.id);
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: returningBefore[0]!.onHandQty.toNumber() }] }], user.id);
+    await receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: returningBefore[1]!.onHandQty.toNumber() }] }], user.id);
 
     const returningAfter = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
     expect(returningAfter.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(0);
@@ -246,7 +247,7 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
 
     // A third attempt to receive more than what's left outstanding is rejected.
     await expect(
-      receiveReturnedPieces(order.id, [{ orderLineId: line.id, qty: 1, gradeId: gradeA.id, binId: bin.id }], user.id),
+      receiveReturnedPieces(order.id, [{ orderLineId: line.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: 1 }] }], user.id),
     ).rejects.toThrow(/still outstanding/);
   });
 
@@ -305,5 +306,95 @@ describe("Fleek flow: stage rules, full rejection, cancellation after dispatch, 
     const debits = ledgerEntries.filter((e) => e.direction === "debit").reduce((sum, e) => sum + e.amount.toNumber(), 0);
     const credits = ledgerEntries.filter((e) => e.direction === "credit").reduce((sum, e) => sum + e.amount.toNumber(), 0);
     expect(debits).toBe(credits);
+  });
+
+  // docs/07-fleek-flow-fixes.md Fix 2: every Fleek action runs in one
+  // transaction now, so a failure partway through rolls back everything —
+  // including steps (the stock move, the QC/refund record) that used to
+  // commit on their own before this fix.
+  it("a forced failure during QC's ledger posting rolls back the stock move and QC record too, leaving the order untouched", async () => {
+    const { order, user, product } = await setupAcceptedOrder({ quantity: 3, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+
+    // Force the ledger-posting phase to fail by removing the order's locked exchange rate.
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { exchangeRateSnapshotId: null } });
+
+    await expect(recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 2 }], user.id)).rejects.toThrow(/exchange rate locked/);
+
+    const unchanged = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(unchanged.stage).toBe("dispatched");
+    expect(unchanged.qcResult).toBeNull();
+
+    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
+    expect(qcLines.length).toBe(0);
+
+    const returningStates = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
+    expect(returningStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(0);
+  });
+
+  it("calling recordQcResult twice at the same time on the same order lets exactly one succeed", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 4, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+
+    const results = await Promise.allSettled([
+      recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 4 }], user.id),
+      recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 4 }], user.id),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled").length).toBe(1);
+    expect(results.filter((r) => r.status === "rejected").length).toBe(1);
+
+    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
+    expect(qcLines.length).toBe(1);
+  });
+
+  it("a forced failure while posting a cancellation fee rolls back the stock reversal too, leaving the order dispatched", async () => {
+    const { order, user, product } = await setupAcceptedOrder({ quantity: 3, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { exchangeRateSnapshotId: null } });
+
+    await expect(cancelFleekOrder(order.id, { feeGbp: 2, reason: "forced failure test" }, user.id)).rejects.toThrow(/exchange rate locked/);
+
+    const unchanged = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(unchanged.stage).toBe("dispatched");
+
+    const returningStates = await prisma.stockState.findMany({ where: { productId: product.id, state: "returning_from_fleek" } });
+    expect(returningStates.reduce((sum, s) => sum + s.onHandQty.toNumber(), 0)).toBe(0);
+  });
+
+  it("calling cancelFleekOrder twice at the same time on the same dispatched order lets exactly one succeed", async () => {
+    const { order, user } = await setupAcceptedOrder({ quantity: 3, unitPrice: 20, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+
+    const results = await Promise.allSettled([
+      cancelFleekOrder(order.id, { reason: "race A" }, user.id),
+      cancelFleekOrder(order.id, { reason: "race B" }, user.id),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled").length).toBe(1);
+    expect(results.filter((r) => r.status === "rejected").length).toBe(1);
+  });
+
+  it("a forced failure while posting a post-delivery refund rolls back the refund record too, leaving nothing pending", async () => {
+    const { order, user, gbp } = await setupAcceptedOrder({ quantity: 1, unitPrice: 10, rate: 375 });
+    await dispatchFleekOrder(order.id, user.id);
+    const line = (await prisma.salesOrderLine.findMany({ where: { orderId: order.id } }))[0]!;
+    await recordQcResult(order.id, [{ orderLineId: line.id, keptQty: 1 }], user.id);
+    const receivingAccount = await prisma.account.create({ data: { label: `Payoneer-${randomUUID()}`, currencyId: gbp.id, kind: "bank" } });
+    await recordFleekPayout(
+      { payoutDate: new Date(), amountGbp: 10, receivingAccountId: receivingAccount.id, lines: [{ orderId: order.id, type: "order_settlement", amountGbp: 10 }] },
+      user.id,
+    );
+    await markDelivered(order.id, new Date(), user.id);
+
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { exchangeRateSnapshotId: null } });
+
+    await expect(
+      recordPostDeliveryRefund(order.id, { amountGbp: 5, stockComingBack: false, reason: "forced failure test" }, user.id),
+    ).rejects.toThrow(/exchange rate locked/);
+
+    const refunds = await prisma.refund.findMany({ where: { orderId: order.id } });
+    expect(refunds.length).toBe(0);
   });
 });

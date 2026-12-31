@@ -14,8 +14,10 @@
  * already-dispatched pieces back (a QC rejection, or a cancellation after
  * dispatch) needs its own reversal, which both C3 and C6 share.
  */
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
+import { enterBranchContext } from "../../lib/branchContext.js";
 import { Decimal, sumDecimal, assertEqual } from "../../lib/money.js";
 import { autoReserveOrder, autoFulfilAndDispatchOrder } from "./fulfilmentAutomationService.js";
 import { totalDispatchedForLine } from "./dispatchService.js";
@@ -29,9 +31,10 @@ import { computeOrderCostSummary, netUnitPriceAfterDiscount } from "./salesOrder
 
 type FleekStage = "accepted" | "dispatched" | "awaiting_payout" | "in_transit" | "delivered" | "closed" | "cancelled";
 
-async function loadFleekOrder(orderId: string) {
-  const order = await prisma.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
-  const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
+async function loadFleekOrder(orderId: string, outerTx?: Prisma.TransactionClient) {
+  const tx: Prisma.TransactionClient = outerTx ? outerTx : (prisma as unknown as Prisma.TransactionClient);
+  const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId }, include: { lines: true } });
+  const channel = await tx.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
   if (channel.flowType !== "fleek") {
     throw new Error(`Order ${order.orderNumber}'s channel is not a Fleek channel`);
   }
@@ -90,9 +93,18 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
     }
 
     const { subtotal: originalOrderValue } = computeOrderCostSummary(order);
-    const proposedPct = order.commissionType === "percentage" ? order.commissionValue : null;
-    const commissionPct = proposedPct ?? channel.defaultCommissionPct ?? new Decimal(0);
-    const commissionAmountLocked = commissionPct.dividedBy(100).times(originalOrderValue);
+    // docs/07-fleek-flow-fixes.md S3: a fixed commission used to be
+    // ignored entirely — commissionType === "fixed" fell through to the
+    // channel's default percentage instead of using commissionValue.
+    let commissionPct: Decimal;
+    let commissionAmountLocked: Decimal;
+    if (order.commissionType === "fixed") {
+      commissionPct = new Decimal(0);
+      commissionAmountLocked = order.commissionValue ?? new Decimal(0);
+    } else {
+      commissionPct = order.commissionType === "percentage" ? order.commissionValue! : (channel.defaultCommissionPct ?? new Decimal(0));
+      commissionAmountLocked = commissionPct.dividedBy(100).times(originalOrderValue);
+    }
 
     const result = await tx.salesOrder.update({
       where: { id: order.id },
@@ -131,9 +143,7 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
 /**
  * C2. Picks and dispatches whatever's available (reusing
  * autoFulfilAndDispatchOrder with skipLedgerPosting — revenue posts at QC,
- * not here). A line needing the detailed restricted-grade picker is
- * reported back in `skipped`, same as the function it reuses, rather than
- * failing the whole call — the lines that COULD dispatch still should.
+ * not here).
  *
  * autoFulfilAndDispatchOrder always runs its own fresh suggestAllocation ->
  * reserveStock pass; it doesn't know how to pick up an existing reservation.
@@ -144,26 +154,71 @@ export async function acceptFleekOrder(orderId: string, actorUserId: string) {
  * them is a no-op on the actual stock outcome — nothing else can claim the
  * same FIFO layer in between — it only means dispatch creates its own fresh
  * Reservation/Pick rows rather than reusing Accept's.
+ *
+ * docs/07-fleek-flow-fixes.md Fix 3, confirmed with the owner: a stock
+ * shortfall is not a hard block — we ship whatever's available and record a
+ * Cancellation for the missing quantity on that line. A line that's
+ * ambiguous for a different reason (a restricted grade requirement with
+ * more than one choice) still blocks the whole dispatch, since the stock
+ * genuinely exists and a human needs to use the Advanced picker rather than
+ * have the system guess or write it off.
  */
 export async function dispatchFleekOrder(orderId: string, actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "accepted");
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
 
-  for (const line of order.lines) {
-    const reservations = await prisma.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
-    for (const reservation of reservations) {
-      await releaseReservation(reservation.id);
+    // Same-value CAS (Fix 2): claims exclusivity without assuming the final
+    // stage, since whether this ends at "dispatched" or "cancelled" depends
+    // on how much stock turns out to be available below.
+    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "accepted" }, data: { stage: "accepted" } });
+    if (moved.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "accepted" — refresh the page`);
     }
-  }
 
-  const { fulfilled, skipped } = await autoFulfilAndDispatchOrder(orderId, actorUserId, { skipLedgerPosting: true });
+    for (const line of order.lines) {
+      const reservations = await tx.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
+      for (const reservation of reservations) {
+        await releaseReservation(reservation.id, tx);
+      }
+    }
 
-  const updated = await prisma.salesOrder.update({ where: { id: orderId }, data: { stage: "dispatched" } });
-  await prisma.auditEvent.create({
-    data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped } },
+    const { fulfilled, skipped } = await autoFulfilAndDispatchOrder(orderId, actorUserId, { skipLedgerPosting: true }, tx);
+
+    const pickerBlocked = skipped.filter((s) => s.reason.includes("needs the detailed picker"));
+    if (pickerBlocked.length > 0) {
+      const details = order.lines
+        .map((line) => {
+          const reason = skipped.find((s) => s.lineId === line.id)?.reason;
+          if (!reason) return null;
+          const available = fulfilled.find((f) => f.lineId === line.id)?.quantity ?? "0";
+          return `line ${line.id} (ordered ${line.quantity.toString()}, available ${available}): ${reason}`;
+        })
+        .filter((x): x is string => x !== null);
+      throw new Error(`Nothing could be dispatched: ${details.join("; ")} — use the Advanced picker for the restricted-grade line(s)`);
+    }
+
+    for (const line of order.lines) {
+      const reason = skipped.find((s) => s.lineId === line.id)?.reason;
+      if (!reason) continue;
+      const dispatchedQty = fulfilled.find((f) => f.lineId === line.id)?.quantity;
+      const shortfall = line.quantity.minus(dispatchedQty ? new Decimal(dispatchedQty) : new Decimal(0));
+      if (shortfall.lessThanOrEqualTo(0)) continue;
+      await tx.cancellation.create({
+        data: { orderLineId: line.id, qty: shortfall, reason: `Fleek dispatch shortfall: ${reason}` },
+      });
+    }
+
+    const totalDispatched = sumDecimal(fulfilled.map((f) => new Decimal(f.quantity)));
+    const finalStage: FleekStage = totalDispatched.greaterThan(0) ? "dispatched" : "cancelled";
+    await tx.salesOrder.update({ where: { id: orderId }, data: { stage: finalStage } });
+
+    await tx.auditEvent.create({
+      data: { actorUserId, action: "fleek_dispatch", entityType: "SalesOrder", entityId: orderId, afterJson: { fulfilled, skipped, stage: finalStage } },
+    });
+
+    const updated = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
+    return { order: updated, fulfilled, skipped };
   });
-
-  return { order: updated, fulfilled, skipped };
 }
 
 interface QcResultLineInput {
@@ -185,80 +240,90 @@ interface QcResultLineInput {
  *   Dr COGS / Cr INVENTORY — cost of kept pieces only.
  */
 export async function recordQcResult(orderId: string, lines: QcResultLineInput[], actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "dispatched");
-
-  const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
-
-  let totalKeptValueNative = new Decimal(0);
-  let totalCogsPkr = new Decimal(0);
-  let totalKeptQty = new Decimal(0);
-  let totalRejectedQty = new Decimal(0);
-  const qcResultLinesData: { orderLineId: string; dispatchedQty: Decimal; keptQty: Decimal; rejectedQty: Decimal }[] = [];
-  const rejectionMoves: { costLayerId: string; qty: Decimal }[] = [];
-
-  for (const input of lines) {
-    const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
-    const dispatchedQty = await totalDispatchedForLine(input.orderLineId);
-    const keptQty = new Decimal(input.keptQty);
-    if (keptQty.lessThan(0) || keptQty.greaterThan(dispatchedQty)) {
-      throw new Error(`Line ${input.orderLineId}: keptQty must be between 0 and the dispatched quantity (${dispatchedQty.toString()})`);
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
+    const guard = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "dispatched" }, data: { stage: "dispatched" } });
+    if (guard.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "dispatched" — refresh the page`);
     }
-    const rejectedQty = dispatchedQty.minus(keptQty);
 
-    const netUnitPrice = netUnitPriceAfterDiscount(
-      orderLine.unitPrice ?? new Decimal(0),
-      orderLine.quantity,
-      orderLine.discountType,
-      orderLine.discountValue,
-    );
-    totalKeptValueNative = totalKeptValueNative.plus(keptQty.times(netUnitPrice));
+    const pkr = await tx.currency.findUniqueOrThrow({ where: { code: "PKR" } });
 
-    const shipmentLines = await prisma.shipmentLine.findMany({
-      where: { orderLineId: input.orderLineId },
-      include: { pickAllocation: { include: { costLayer: true } }, shipment: true },
-      orderBy: { shipment: { createdAt: "desc" } }, // last-dispatched first
-    });
+    let totalKeptValueNative = new Decimal(0);
+    let totalCogsPkr = new Decimal(0);
+    let totalKeptQty = new Decimal(0);
+    let totalRejectedQty = new Decimal(0);
+    const qcResultLinesData: { orderLineId: string; dispatchedQty: Decimal; keptQty: Decimal; rejectedQty: Decimal }[] = [];
+    const rejectionMoves: { orderLineId: string; costLayerId: string; qty: Decimal }[] = [];
 
-    let remainingToReject = rejectedQty;
-    for (const sl of shipmentLines) {
-      if (!sl.pickAllocation) continue;
-      const rejectFromThis = Decimal.min(sl.quantity, remainingToReject);
-      const keepFromThis = sl.quantity.minus(rejectFromThis);
-      if (keepFromThis.greaterThan(0)) {
-        totalCogsPkr = totalCogsPkr.plus(keepFromThis.times(sl.pickAllocation.costLayer.unitCost));
+    for (const input of lines) {
+      const orderLine = await tx.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
+      const dispatchedQty = await totalDispatchedForLine(input.orderLineId);
+      const keptQty = new Decimal(input.keptQty);
+      if (keptQty.lessThan(0) || keptQty.greaterThan(dispatchedQty)) {
+        throw new Error(`Line ${input.orderLineId}: keptQty must be between 0 and the dispatched quantity (${dispatchedQty.toString()})`);
       }
-      if (rejectFromThis.greaterThan(0)) {
-        rejectionMoves.push({ costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
-        remainingToReject = remainingToReject.minus(rejectFromThis);
+      const rejectedQty = dispatchedQty.minus(keptQty);
+
+      const netUnitPrice = netUnitPriceAfterDiscount(
+        orderLine.unitPrice ?? new Decimal(0),
+        orderLine.quantity,
+        orderLine.discountType,
+        orderLine.discountValue,
+      );
+      totalKeptValueNative = totalKeptValueNative.plus(keptQty.times(netUnitPrice));
+
+      const shipmentLines = await tx.shipmentLine.findMany({
+        where: { orderLineId: input.orderLineId },
+        include: { pickAllocation: { include: { costLayer: true } }, shipment: true },
+        orderBy: { shipment: { createdAt: "desc" } }, // last-dispatched first
+      });
+
+      let remainingToReject = rejectedQty;
+      for (const sl of shipmentLines) {
+        if (!sl.pickAllocation) continue;
+        const rejectFromThis = Decimal.min(sl.quantity, remainingToReject);
+        const keepFromThis = sl.quantity.minus(rejectFromThis);
+        if (keepFromThis.greaterThan(0)) {
+          totalCogsPkr = totalCogsPkr.plus(keepFromThis.times(sl.pickAllocation.costLayer.unitCost));
+        }
+        if (rejectFromThis.greaterThan(0)) {
+          rejectionMoves.push({ orderLineId: input.orderLineId, costLayerId: sl.pickAllocation.costLayerId, qty: rejectFromThis });
+          remainingToReject = remainingToReject.minus(rejectFromThis);
+        }
       }
+      assertEqual(remainingToReject, new Decimal(0), `Line ${input.orderLineId}: could not find ${rejectedQty.toString()} dispatched pieces to reject`);
+
+      qcResultLinesData.push({ orderLineId: input.orderLineId, dispatchedQty, keptQty, rejectedQty });
+      totalKeptQty = totalKeptQty.plus(keptQty);
+      totalRejectedQty = totalRejectedQty.plus(rejectedQty);
     }
-    assertEqual(remainingToReject, new Decimal(0), `Line ${input.orderLineId}: could not find ${rejectedQty.toString()} dispatched pieces to reject`);
 
-    qcResultLinesData.push({ orderLineId: input.orderLineId, dispatchedQty, keptQty, rejectedQty });
-    totalKeptQty = totalKeptQty.plus(keptQty);
-    totalRejectedQty = totalRejectedQty.plus(rejectedQty);
-  }
+    const qcResult = totalRejectedQty.isZero() ? "all_approved" : totalKeptQty.isZero() ? "rejected" : "partly_approved";
 
-  const qcResult = totalRejectedQty.isZero() ? "all_approved" : totalKeptQty.isZero() ? "rejected" : "partly_approved";
+    // Everything from here on shares this one transaction (docs/07-fleek-
+    // flow-fixes.md Fix 2) — a failure anywhere below rolls back the stock
+    // moves, the QC line records and the ledger posting together.
+    for (const move of rejectionMoves) {
+      await receiveDispatchedStockBack(
+        {
+          costLayerId: move.costLayerId,
+          quantity: move.qty,
+          destinationState: "returning_from_fleek",
+          actorUserId,
+          relatedDocumentType: "SalesOrder",
+          relatedDocumentId: orderId,
+        },
+        tx,
+      );
+      await tx.fleekReturnBatch.create({
+        data: { orderId, orderLineId: move.orderLineId, costLayerId: move.costLayerId, qty: move.qty, source: "qc_rejection" },
+      });
+    }
 
-  // Move rejected pieces onto the books before any ledger posting, so a
-  // failure here rolls back the whole QC result rather than half-posting.
-  for (const move of rejectionMoves) {
-    await receiveDispatchedStockBack({
-      costLayerId: move.costLayerId,
-      quantity: move.qty,
-      destinationState: "returning_from_fleek",
-      actorUserId,
-      relatedDocumentType: "SalesOrder",
-      relatedDocumentId: orderId,
-    });
-  }
+    await tx.qcResultLine.createMany({ data: qcResultLinesData.map((l) => ({ ...l, orderId })) });
 
-  await prisma.qcResultLine.createMany({ data: qcResultLinesData.map((l) => ({ ...l, orderId })) });
-
-  if (qcResult !== "rejected") {
-    await runSerializable(async (tx) => {
+    if (qcResult !== "rejected") {
       const rate = await resolveOrderPkrRate(tx, order, pkr.id);
       const keptValuePkr = totalKeptValueNative.times(rate);
 
@@ -319,113 +384,124 @@ export async function recordQcResult(orderId: string, lines: QcResultLineInput[]
       }
 
       await postBalancedWithin(tx, { relatedDocumentType: "SalesOrderQc", relatedDocumentId: orderId, actorUserId, entries });
+    }
+
+    const newStage: FleekStage = qcResult === "rejected" ? "cancelled" : "awaiting_payout";
+    const updated = await tx.salesOrder.update({
+      where: { id: orderId },
+      data: { stage: newStage, qcResult, qcAt: new Date() },
     });
-  }
 
-  const newStage: FleekStage = qcResult === "rejected" ? "cancelled" : "awaiting_payout";
-  const updated = await prisma.salesOrder.update({
-    where: { id: orderId },
-    data: { stage: newStage, qcResult, qcAt: new Date() },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_qc_result",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        afterJson: { qcResult, totalKeptQty: totalKeptQty.toString(), totalRejectedQty: totalRejectedQty.toString() },
+      },
+    });
+
+    return { order: updated, qcResult, totalKeptQty, totalRejectedQty };
   });
+}
 
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_qc_result",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      afterJson: { qcResult, totalKeptQty: totalKeptQty.toString(), totalRejectedQty: totalRejectedQty.toString() },
-    },
-  });
-
-  return { order: updated, qcResult, totalKeptQty, totalRejectedQty };
+interface ReceiveReturnedPiecesGradeInput {
+  gradeId: string;
+  binId: string;
+  qty: Decimal | number;
 }
 
 interface ReceiveReturnedPiecesInput {
   orderLineId: string;
-  qty: Decimal | number;
-  gradeId: string;
-  binId: string;
+  grades: ReceiveReturnedPiecesGradeInput[];
 }
 
 /**
- * C4. Grades rejected-and-returned pieces back to saleable, at their
- * original cost (gradeTransfer, generalized in Part C to source from
- * "returning_from_fleek"). gradeTransfer must conserve the FULL amount of
- * whatever StockState row it drains (acceptance test #1 — no silent
- * partial loss), so `qty` must exactly match one or more complete
- * "returning_from_fleek" batches for this product; it can't slice an
- * arbitrary partial amount out of a shared batch. Doing this across
- * several calls (as physical parcels arrive) is what Part C4's "done in
- * parts" means in practice.
+ * C4. Grades pieces returning from Fleek back to saleable, at their
+ * original cost — QC rejections and cancellations after dispatch both
+ * leave a FleekReturnBatch row (docs/07-fleek-flow-fixes.md Fix 4) tracking
+ * exactly how many pieces, from which cost layer, belong to THIS order's
+ * line. Draining is scoped to this order's own batches (oldest first), so
+ * one order can never take another order's returning pieces even when
+ * they share a cost layer; any quantity up to what's outstanding is
+ * allowed (gradeTransfer's allowPartialSource), and a single call can
+ * split the pieces across several grades.
  */
 export async function receiveReturnedPieces(orderId: string, lines: ReceiveReturnedPiecesInput[], actorUserId: string) {
-  const results = [];
-  for (const input of lines) {
-    const qty = new Decimal(input.qty);
-    const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: input.orderLineId } });
-    const qcLine = await prisma.qcResultLine.findFirstOrThrow({ where: { orderId, orderLineId: input.orderLineId } });
-    const stillOutstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
-    if (qty.greaterThan(stillOutstanding)) {
-      throw new Error(`Only ${stillOutstanding.toString()} of this line's rejected pieces are still outstanding`);
-    }
+  return runSerializable(async (tx) => {
+    for (const input of lines) {
+      const totalRequested = sumDecimal(input.grades.map((g) => new Decimal(g.qty)));
 
-    const returningStates = await prisma.stockState.findMany({
-      where: { productId: orderLine.productId, state: "returning_from_fleek" },
-      include: { costLayer: true },
-      orderBy: { costLayer: { createdAt: "asc" } },
-    });
-
-    let remaining = qty;
-    const toDrain: typeof returningStates = [];
-    for (const state of returningStates) {
-      if (remaining.lessThanOrEqualTo(0)) break;
-      if (state.onHandQty.lessThanOrEqualTo(0)) continue;
-      toDrain.push(state);
-      remaining = remaining.minus(state.onHandQty);
-    }
-    if (!remaining.isZero()) {
-      const available = sumDecimal(toDrain.map((s) => s.onHandQty));
-      throw new Error(
-        `Cannot receive exactly ${qty.toString()} pieces — "returning from Fleek" stock exists in whole batches that don't add up to that amount. ${available.toString()} is available by receiving the full batches found so far.`,
-      );
-    }
-
-    for (const state of toDrain) {
-      await gradeTransfer({
-        sourceCostLayerId: state.costLayerId,
-        splits: [{ gradeId: input.gradeId, binId: input.binId, quantity: state.onHandQty }],
-        actorUserId,
-        sourceState: "returning_from_fleek",
-        destinationState: "saleable",
+      const batches = await tx.fleekReturnBatch.findMany({
+        where: { orderId, orderLineId: input.orderLineId },
+        orderBy: { createdAt: "asc" },
       });
+      const queue = batches
+        .map((b) => ({ id: b.id, costLayerId: b.costLayerId, remaining: b.qty.minus(b.receivedQty) }))
+        .filter((b) => b.remaining.greaterThan(0));
+      const outstanding = sumDecimal(queue.map((b) => b.remaining));
+      if (totalRequested.greaterThan(outstanding)) {
+        throw new Error(`Only ${outstanding.toString()} of this line's returning pieces are still outstanding`);
+      }
+
+      const receivedByBatch = new Map<string, Decimal>();
+      for (const grade of input.grades) {
+        let need = new Decimal(grade.qty);
+        while (need.greaterThan(0)) {
+          const batch = queue[0]!;
+          const take = Decimal.min(need, batch.remaining);
+          await gradeTransfer(
+            {
+              sourceCostLayerId: batch.costLayerId,
+              splits: [{ gradeId: grade.gradeId, binId: grade.binId, quantity: take }],
+              actorUserId,
+              sourceState: "returning_from_fleek",
+              destinationState: "saleable",
+              allowPartialSource: true,
+            },
+            tx,
+          );
+          receivedByBatch.set(batch.id, (receivedByBatch.get(batch.id) ?? new Decimal(0)).plus(take));
+          batch.remaining = batch.remaining.minus(take);
+          need = need.minus(take);
+          if (batch.remaining.lessThanOrEqualTo(0)) queue.shift();
+        }
+      }
+
+      for (const [batchId, received] of receivedByBatch) {
+        const batch = batches.find((b) => b.id === batchId)!;
+        await tx.fleekReturnBatch.update({ where: { id: batchId }, data: { receivedQty: batch.receivedQty.plus(received) } });
+      }
     }
 
-    const updatedQcLine = await prisma.qcResultLine.update({
-      where: { id: qcLine.id },
-      data: { receivedBackQty: qcLine.receivedBackQty.plus(qty) },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_receive_returned_pieces",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        afterJson: {
+          lines: lines.map((l) => ({
+            orderLineId: l.orderLineId,
+            grades: l.grades.map((g) => ({ gradeId: g.gradeId, binId: g.binId, qty: new Decimal(g.qty).toString() })),
+          })),
+        },
+      },
     });
-    results.push(updatedQcLine);
-  }
 
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_receive_returned_pieces",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      afterJson: { lines: lines.map((l) => ({ orderLineId: l.orderLineId, qty: new Decimal(l.qty).toString() })) },
-    },
+    return tx.fleekReturnBatch.findMany({ where: { orderId } });
   });
-
-  return results;
 }
 
 interface FleekPayoutLineInput {
   orderId?: string;
   type: "order_settlement" | "shipping" | "refund_deduction" | "cancellation_fee" | "other_deduction";
   amountGbp: Decimal | number;
+  differenceReason?: string; // order_settlement only (Fix 5): required when amountGbp doesn't match the expected amount
 }
+
+const PAYOUT_RATE_MAX_AGE_DAYS = 3;
 
 /**
  * C5. Records a Fleek GBP remittance covering one or more orders and
@@ -455,6 +531,8 @@ export async function recordFleekPayout(
     reference?: string;
     notes?: string;
     lines: FleekPayoutLineInput[];
+    manualRateGbpToPkr?: Decimal | number; // required when no snapshot exists within PAYOUT_RATE_MAX_AGE_DAYS of payoutDate
+    manualRateReason?: string;
   },
   actorUserId: string,
 ) {
@@ -469,13 +547,43 @@ export async function recordFleekPayout(
 
   return runSerializable(async (tx) => {
     const pkr = await pkrCurrency(tx);
+    const gbp = await tx.currency.findUniqueOrThrow({ where: { code: "GBP" } });
     const receivingAccount = await tx.account.findUniqueOrThrow({ where: { id: params.receivingAccountId } });
-    const payoutRateSnapshot = await tx.exchangeRateSnapshot.findFirst({
-      where: { fromCurrencyId: receivingAccount.currencyId, toCurrencyId: pkr.id },
+    // docs/07-fleek-flow-fixes.md Fix 5: Fleek payouts are always GBP.
+    if (receivingAccount.currencyId !== gbp.id) {
+      throw new Error("The receiving account must be a GBP account — Fleek always pays in GBP");
+    }
+
+    // docs/07-fleek-flow-fixes.md Fix 5: use the rate captured on, or
+    // closest before, payoutDate — not just whatever's latest — so a
+    // payout entered late doesn't get today's rate.
+    let payoutRateSnapshot = await tx.exchangeRateSnapshot.findFirst({
+      where: { fromCurrencyId: receivingAccount.currencyId, toCurrencyId: pkr.id, capturedAt: { lte: params.payoutDate } },
       orderBy: { capturedAt: "desc" },
     });
-    if (!payoutRateSnapshot) {
-      throw new Error("No exchange rate available to convert this payout to PKR — run the daily refresh first");
+    const maxAgeMs = PAYOUT_RATE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
+    const tooOld = payoutRateSnapshot && params.payoutDate.getTime() - payoutRateSnapshot.capturedAt.getTime() > maxAgeMs;
+    if (!payoutRateSnapshot || tooOld) {
+      if (params.manualRateGbpToPkr === undefined) {
+        throw new Error(
+          `No exchange rate within ${PAYOUT_RATE_MAX_AGE_DAYS} days of ${params.payoutDate.toISOString().slice(0, 10)} — provide manualRateGbpToPkr`,
+        );
+      }
+      if (!params.manualRateReason) {
+        throw new Error("manualRateReason is required when providing a manual exchange rate");
+      }
+      payoutRateSnapshot = await tx.exchangeRateSnapshot.create({
+        data: {
+          fromCurrencyId: receivingAccount.currencyId,
+          toCurrencyId: pkr.id,
+          rate: new Decimal(params.manualRateGbpToPkr),
+          source: "fleek payout (manual override)",
+          isManualOverride: true,
+          overrideReason: params.manualRateReason,
+          overrideByUserId: actorUserId,
+          capturedAt: params.payoutDate,
+        },
+      });
     }
 
     const payout = await tx.fleekPayout.create({
@@ -506,7 +614,7 @@ export async function recordFleekPayout(
       const line = params.lines[i]!;
       const lineAmountGbp = lineAmounts[i]!; // signed: plus is money to us, minus is a deduction
 
-      await tx.fleekPayoutLine.create({
+      const createdLine = await tx.fleekPayoutLine.create({
         data: { payoutId: payout.id, orderId: line.orderId, type: line.type, amountGbp: lineAmountGbp },
       });
 
@@ -518,6 +626,42 @@ export async function recordFleekPayout(
           throw new Error(`Order ${order.orderNumber} is not awaiting payout (stage: ${order.stage})`);
         }
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
+
+        // docs/07-fleek-flow-fixes.md Fix 5: check the entered amount
+        // against what's actually owed (kept value minus locked commission)
+        // instead of trusting whatever was typed.
+        const keptValue = await computeOrderSettlementExpectedGbp(tx, order.id);
+        const expectedAmountGbp = keptValue.minus(order.commissionAmountLocked ?? new Decimal(0));
+        const differenceGbp = lineAmountGbp.minus(expectedAmountGbp);
+        if (!differenceGbp.isZero() && !line.differenceReason) {
+          throw new Error(
+            `Order ${order.orderNumber}: entered amount ${lineAmountGbp.toString()} differs from the expected ${expectedAmountGbp.toString()} — a differenceReason is required`,
+          );
+        }
+        await tx.fleekPayoutLine.update({
+          where: { id: createdLine.id },
+          data: { expectedAmountGbp, differenceGbp, differenceReason: differenceGbp.isZero() ? null : line.differenceReason },
+        });
+        if (!differenceGbp.isZero()) {
+          const differencePkr = differenceGbp.abs().times(rate);
+          const salesRevenue = await controlAccount(tx, "SALES_REVENUE");
+          await postBalancedWithin(tx, {
+            relatedDocumentType: "SalesOrderFleekPayoutDifference",
+            relatedDocumentId: order.id,
+            actorUserId,
+            entries:
+              differenceGbp.lessThan(0)
+                ? [
+                    { accountId: marketplaceFees.id, direction: "debit", amount: differencePkr, currencyId: pkr.id },
+                    { accountId: fleekReceivable.id, direction: "credit", amount: differencePkr, currencyId: pkr.id },
+                  ]
+                : [
+                    { accountId: fleekReceivable.id, direction: "debit", amount: differencePkr, currencyId: pkr.id },
+                    { accountId: salesRevenue.id, direction: "credit", amount: differencePkr, currencyId: pkr.id },
+                  ],
+          });
+        }
+
         bookedTotalPkr = bookedTotalPkr.plus(lineAmountGbp.times(rate));
         await tx.salesOrder.update({ where: { id: order.id }, data: { stage: "in_transit" } });
       } else if (line.type === "shipping") {
@@ -562,17 +706,35 @@ export async function recordFleekPayout(
         if (lineAmountGbp.greaterThanOrEqualTo(0)) throw new Error("refund_deduction amount must be negative (it's a deduction)");
         const magnitude = lineAmountGbp.negated();
         const refund = await tx.refund.findFirstOrThrow({
-          where: { orderId: line.orderId, settledBy: "fleek_deduction", status: "pending" },
+          where: { orderId: line.orderId, settledBy: "fleek_deduction", status: { in: ["pending", "partially_refunded"] } },
         });
+        // docs/07-fleek-flow-fixes.md Fix 5: a deduction can't clear more
+        // than what's actually owed; deducting less than the full amount
+        // leaves the remainder pending for a later payout.
+        if (magnitude.greaterThan(refund.amount)) {
+          throw new Error(`Cannot deduct ${magnitude.toString()} — only ${refund.amount.toString()} of this refund is outstanding`);
+        }
         const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: line.orderId } });
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
         bookedTotalPkr = bookedTotalPkr.minus(magnitude.times(rate));
-        await tx.refund.update({ where: { id: refund.id }, data: { status: "refunded", paidAt: new Date() } });
+        const remaining = refund.amount.minus(magnitude);
+        await tx.refund.update({
+          where: { id: refund.id },
+          data: remaining.isZero() ? { status: "refunded", paidAt: new Date() } : { amount: remaining, status: "partially_refunded" },
+        });
       } else if (line.type === "cancellation_fee") {
         if (!line.orderId) throw new Error("cancellation_fee line requires an orderId");
         if (lineAmountGbp.greaterThanOrEqualTo(0)) throw new Error("cancellation_fee amount must be negative (it's a deduction)");
         const magnitude = lineAmountGbp.negated();
         const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: line.orderId } });
+        // docs/07-fleek-flow-fixes.md Fix 5: must equal the fee actually
+        // posted at cancellation (stored directly on the order), not just
+        // whatever's typed here.
+        if (!order.cancellationFeeGbp || !magnitude.equals(order.cancellationFeeGbp)) {
+          throw new Error(
+            `Order ${order.orderNumber}: cancellation fee entered (${magnitude.toString()}) does not match the fee posted at cancellation (${order.cancellationFeeGbp?.toString() ?? "0"})`,
+          );
+        }
         const rate = await resolveOrderPkrRate(tx, order, pkr.id);
         bookedTotalPkr = bookedTotalPkr.minus(magnitude.times(rate));
         // Already posted at cancellation time (C6) — this line just clears it against a real payout.
@@ -639,51 +801,79 @@ export async function recordFleekPayout(
  * commission.
  */
 export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decimal | number; reason: string }, actorUserId: string) {
-  const order = await loadFleekOrder(orderId);
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
 
-  const alreadyCancelledFromQcRejection = order.stage === "cancelled" && order.qcResult === "rejected";
-  if (!alreadyCancelledFromQcRejection && order.stage !== "accepted" && order.stage !== "dispatched") {
-    throw new Error(`Order ${order.orderNumber} cannot be cancelled from stage "${order.stage}"`);
-  }
-  if (alreadyCancelledFromQcRejection) {
-    // Unlike the accepted/dispatched paths, nothing about the order's state
-    // changes here to block a repeat call — the stage was already
-    // "cancelled" before this ran and stays that way. Without this check, a
-    // second fee-only call would post the cancellation fee a second time.
-    const alreadyFeeCharged = await prisma.auditEvent.findFirst({ where: { action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId } });
-    if (alreadyFeeCharged) {
-      throw new Error(`Order ${order.orderNumber} was already cancelled (and its fee, if any, already charged)`);
+    const alreadyCancelledFromQcRejection = order.stage === "cancelled" && order.qcResult === "rejected";
+    if (!alreadyCancelledFromQcRejection && order.stage !== "accepted" && order.stage !== "dispatched") {
+      throw new Error(`Order ${order.orderNumber} cannot be cancelled from stage "${order.stage}"`);
     }
-  }
 
-  if (order.stage === "accepted") {
-    for (const line of order.lines) {
-      const reservations = await prisma.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
-      for (const reservation of reservations) {
-        if (reservation.quantity.lessThanOrEqualTo(0)) continue;
-        await cancelReservedOrPickedQuantity({ reservationId: reservation.id, quantity: reservation.quantity, reason: params.reason, actorUserId });
+    if (alreadyCancelledFromQcRejection) {
+      // Unlike the accepted/dispatched paths, nothing about the order's
+      // stage changes here to block a repeat call — it was already
+      // "cancelled" and stays that way. Without this check, a second
+      // fee-only call would post the cancellation fee a second time. Both
+      // the check and the fee posting below run in this same serializable
+      // transaction, so two concurrent fee-only calls can't both pass it.
+      const alreadyFeeCharged = await tx.auditEvent.findFirst({ where: { action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId } });
+      if (alreadyFeeCharged) {
+        throw new Error(`Order ${order.orderNumber} was already cancelled (and its fee, if any, already charged)`);
+      }
+    } else {
+      // Atomic guard (docs/07-fleek-flow-fixes.md Fix 2): claims the stage
+      // change up front, so a concurrent second call sees count !== 1 and
+      // fails immediately instead of both racing through the stock reversal
+      // and fee posting below.
+      const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: order.stage }, data: { stage: "cancelled" } });
+      if (moved.count !== 1) {
+        throw new Error(`Order ${order.orderNumber} is no longer at stage "${order.stage}" — refresh the page`);
       }
     }
-  } else if (order.stage === "dispatched") {
-    for (const line of order.lines) {
-      const shipmentLines = await prisma.shipmentLine.findMany({ where: { orderLineId: line.id }, include: { pickAllocation: true } });
-      for (const sl of shipmentLines) {
-        if (!sl.pickAllocation) continue;
-        await receiveDispatchedStockBack({
-          costLayerId: sl.pickAllocation.costLayerId,
-          quantity: sl.quantity,
-          destinationState: "returning_from_fleek",
-          actorUserId,
-          relatedDocumentType: "SalesOrder",
-          relatedDocumentId: orderId,
-        });
+
+    if (order.stage === "accepted") {
+      for (const line of order.lines) {
+        const reservations = await tx.reservation.findMany({ where: { orderLineId: line.id, status: { not: "released" } } });
+        for (const reservation of reservations) {
+          if (reservation.quantity.lessThanOrEqualTo(0)) continue;
+          await cancelReservedOrPickedQuantity(
+            { reservationId: reservation.id, quantity: reservation.quantity, reason: params.reason, actorUserId },
+            tx,
+          );
+        }
+      }
+    } else if (order.stage === "dispatched") {
+      for (const line of order.lines) {
+        const shipmentLines = await tx.shipmentLine.findMany({ where: { orderLineId: line.id }, include: { pickAllocation: true } });
+        for (const sl of shipmentLines) {
+          if (!sl.pickAllocation) continue;
+          await receiveDispatchedStockBack(
+            {
+              costLayerId: sl.pickAllocation.costLayerId,
+              quantity: sl.quantity,
+              destinationState: "returning_from_fleek",
+              actorUserId,
+              relatedDocumentType: "SalesOrder",
+              relatedDocumentId: orderId,
+            },
+            tx,
+          );
+          // docs/07-fleek-flow-fixes.md Fix 1: these pieces never got a QC
+          // event, so without this they could never be received back —
+          // receiveReturnedPieces only ever looked at QcResultLine before.
+          await tx.fleekReturnBatch.create({
+            data: { orderId, orderLineId: line.id, costLayerId: sl.pickAllocation.costLayerId, qty: sl.quantity, source: "cancellation" },
+          });
+        }
       }
     }
-  }
 
-  const feeGbp = params.feeGbp !== undefined ? new Decimal(params.feeGbp) : new Decimal(0);
-  if (feeGbp.greaterThan(0)) {
-    await runSerializable(async (tx) => {
+    const feeGbp = params.feeGbp !== undefined ? new Decimal(params.feeGbp) : new Decimal(0);
+    if (feeGbp.greaterThan(0)) {
+      // docs/07-fleek-flow-fixes.md Fix 5: stored directly so a payout's
+      // cancellation_fee line can check against it without parsing the
+      // audit event this action also writes below.
+      await tx.salesOrder.update({ where: { id: orderId }, data: { cancellationFeeGbp: feeGbp } });
       const pkr = await pkrCurrency(tx);
       const rate = await resolveOrderPkrRate(tx, order, pkr.id);
       const feePkr = feeGbp.times(rate);
@@ -714,15 +904,14 @@ export async function cancelFleekOrder(orderId: string, params: { feeGbp?: Decim
           },
         ],
       });
+    }
+
+    await tx.auditEvent.create({
+      data: { actorUserId, action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId, reason: params.reason, afterJson: { feeGbp: feeGbp.toString() } },
     });
-  }
 
-  const updated = await prisma.salesOrder.update({ where: { id: orderId }, data: { stage: "cancelled" } });
-  await prisma.auditEvent.create({
-    data: { actorUserId, action: "fleek_cancel", entityType: "SalesOrder", entityId: orderId, reason: params.reason, afterJson: { feeGbp: feeGbp.toString() } },
+    return tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
   });
-
-  return updated;
 }
 
 /** C7. From "in_transit" to "delivered". */
@@ -750,13 +939,27 @@ export async function recordPostDeliveryRefund(
   params: { amountGbp: Decimal | number; stockComingBack: boolean; lines?: { orderLineId: string; qty: Decimal | number }[]; reason: string },
   actorUserId: string,
 ) {
-  const order = await loadFleekOrder(orderId);
-  assertStage(order, "delivered");
+  return runSerializable(async (tx) => {
+    const order = await loadFleekOrder(orderId, tx);
+    assertStage(order, "delivered");
 
-  const amountGbp = new Decimal(params.amountGbp);
-  const refund = await createRefund({ orderId, amount: amountGbp, currencyId: order.currencyId, settledBy: "fleek_deduction" });
+    const amountGbp = new Decimal(params.amountGbp);
 
-  await runSerializable(async (tx) => {
+    // docs/07-fleek-flow-fixes.md S5: a refund can never promise back more
+    // than what the order is actually worth — the kept value, less
+    // whatever's already been refunded against it.
+    const keptValue = await computeOrderSettlementExpectedGbp(tx, orderId);
+    const existingRefunds = await tx.refund.findMany({ where: { orderId } });
+    const alreadyRefunded = sumDecimal(existingRefunds.map((r) => r.amount));
+    const remaining = keptValue.minus(alreadyRefunded);
+    if (amountGbp.greaterThan(remaining)) {
+      throw new Error(
+        `Refund of £${amountGbp.toString()} exceeds the £${remaining.toString()} still refundable (kept value £${keptValue.toString()} minus £${alreadyRefunded.toString()} already refunded)`,
+      );
+    }
+
+    const refund = await createRefund({ orderId, amount: amountGbp, currencyId: order.currencyId, settledBy: "fleek_deduction" }, tx);
+
     const pkr = await pkrCurrency(tx);
     const rate = await resolveOrderPkrRate(tx, order, pkr.id);
     const amountPkr = amountGbp.times(rate);
@@ -787,38 +990,70 @@ export async function recordPostDeliveryRefund(
         },
       ],
     });
-  });
 
-  let returnRequestId: string | null = null;
-  if (params.stockComingBack) {
-    const returnRequest = await createReturnRequest({ orderId, requestedByUserId: actorUserId });
-    returnRequestId = returnRequest.id;
-    for (const l of params.lines ?? []) {
-      await createReturnRequestLine({ returnRequestId: returnRequest.id, orderLineId: l.orderLineId, requestedQuantity: l.qty, reason: params.reason });
+    let returnRequestId: string | null = null;
+    if (params.stockComingBack) {
+      const returnRequest = await createReturnRequest({ orderId, requestedByUserId: actorUserId }, tx);
+      returnRequestId = returnRequest.id;
+      for (const l of params.lines ?? []) {
+        await createReturnRequestLine(
+          { returnRequestId: returnRequest.id, orderLineId: l.orderLineId, requestedQuantity: l.qty, reason: params.reason },
+          tx,
+        );
+      }
+      await tx.refund.update({ where: { id: refund.id }, data: { returnRequestId: returnRequest.id } });
     }
-    await prisma.refund.update({ where: { id: refund.id }, data: { returnRequestId: returnRequest.id } });
-  }
 
-  await prisma.auditEvent.create({
-    data: {
-      actorUserId,
-      action: "fleek_post_delivery_refund",
-      entityType: "SalesOrder",
-      entityId: orderId,
-      reason: params.reason,
-      afterJson: { amountGbp: amountGbp.toString(), stockComingBack: params.stockComingBack, returnRequestId },
-    },
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: "fleek_post_delivery_refund",
+        entityType: "SalesOrder",
+        entityId: orderId,
+        reason: params.reason,
+        afterJson: { amountGbp: amountGbp.toString(), stockComingBack: params.stockComingBack, returnRequestId },
+      },
+    });
+
+    return { refund, returnRequestId };
   });
-
-  return { refund, returnRequestId };
 }
 
 /**
  * C9. A delivered order with no open refund and no pieces still returning
- * closes on its own once deliveredAt + refundWindowDays has passed. Called
- * by the daily cron (route) and by a manual "Close now" button (same
- * function, no special-casing).
+ * closes on its own once deliveredAt + refundWindowDays has passed. Shared
+ * by the daily cron (autoCloseFleekOrders) and the single-order
+ * closeFleekOrder — same checks either way, so an order that isn't
+ * actually eligible can never close through either path.
+ *
+ * docs/07-fleek-flow-fixes.md Fix 1/4 replaced the old per-piece
+ * QcResultLine.receivedBackQty tracking with per-order FleekReturnBatch
+ * rows — that field is never written anymore, so "still returning" is
+ * checked against the batches instead.
  */
+async function fleekCloseEligibility(
+  order: { id: string; deliveredAt: Date | null },
+  channel: { refundWindowDays: number },
+  options?: { bypassWindow?: boolean },
+  tx?: Prisma.TransactionClient,
+): Promise<{ eligible: boolean; reason?: string }> {
+  const db: Prisma.TransactionClient = tx ? tx : (prisma as unknown as Prisma.TransactionClient);
+  if (!order.deliveredAt) return { eligible: false, reason: "order has not been marked delivered" };
+  if (!options?.bypassWindow) {
+    const closeAfter = new Date(order.deliveredAt.getTime() + channel.refundWindowDays * 24 * 60 * 60 * 1000);
+    if (closeAfter > new Date()) return { eligible: false, reason: "the refund window has not ended yet" };
+  }
+
+  const openRefund = await db.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
+  if (openRefund) return { eligible: false, reason: "the order has an open refund" };
+
+  const returnBatches = await db.fleekReturnBatch.findMany({ where: { orderId: order.id } });
+  const stillReturning = returnBatches.some((b) => b.qty.minus(b.receivedQty).greaterThan(0));
+  if (stillReturning) return { eligible: false, reason: "pieces are still being returned" };
+
+  return { eligible: true };
+}
+
 export async function autoCloseFleekOrders(actorUserId: string) {
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);
@@ -831,82 +1066,189 @@ export async function autoCloseFleekOrders(actorUserId: string) {
   const closed: string[] = [];
   for (const order of candidates) {
     const channel = fleekChannels.find((c) => c.id === order.channelId)!;
-    const deliveredAt = order.deliveredAt!;
-    const closeAfter = new Date(deliveredAt.getTime() + channel.refundWindowDays * 24 * 60 * 60 * 1000);
-    if (closeAfter > new Date()) continue;
-
-    const openRefund = await prisma.refund.findFirst({ where: { orderId: order.id, status: { in: ["pending", "partially_refunded"] } } });
-    if (openRefund) continue;
-
-    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-    const stillReturning = qcLines.some((l) => l.rejectedQty.greaterThan(l.receivedBackQty));
-    if (stillReturning) continue;
-
-    await prisma.salesOrder.update({ where: { id: order.id }, data: { stage: "closed", closedAt: new Date() } });
-    await prisma.auditEvent.create({
-      data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: deliveredAt.toISOString() } },
+    // ponytail-review finding: wrapped in its own transaction with a
+    // same-value CAS guard, same as every other Fleek mutation (Fix 2) —
+    // without it, this cron and a concurrent manual "Close now" could both
+    // pass eligibility on the same order and both write.
+    const didClose = await runSerializable(async (tx) => {
+      const eligibility = await fleekCloseEligibility(order, channel, undefined, tx);
+      if (!eligibility.eligible) return false;
+      const moved = await tx.salesOrder.updateMany({ where: { id: order.id, stage: "delivered" }, data: { stage: "closed", closedAt: new Date() } });
+      if (moved.count !== 1) return false;
+      await tx.auditEvent.create({
+        data: { actorUserId, action: "fleek_auto_close", entityType: "SalesOrder", entityId: order.id, afterJson: { deliveredAt: order.deliveredAt!.toISOString() } },
+      });
+      return true;
     });
-    closed.push(order.id);
+    if (didClose) closed.push(order.id);
   }
 
   return { closed };
 }
 
 /**
- * C10. Derived "needs attention" list — never a stage, just a read-time
- * flag. Default day-limits match the doc's own defaults (QC 5 days,
- * returns 14 days, payout 14 days); a payout difference or shipping >20%
- * over estimate are always flagged regardless of timing.
+ * Single-order close — the "Close now" button. Same eligibility checks as
+ * the cron (docs/07-fleek-flow-fixes.md S1: this used to call
+ * autoCloseFleekOrders and silently close every other eligible order too).
+ * A manager can close before the refund window ends by passing a reason,
+ * which bypasses only the window check — an open refund or pieces still
+ * returning still block it.
  */
-export async function listNeedsAttention(limits?: { qcDays?: number; returnDays?: number; payoutDays?: number }) {
-  const qcDays = limits?.qcDays ?? 5;
-  const returnDays = limits?.returnDays ?? 14;
-  const payoutDays = limits?.payoutDays ?? 14;
+export async function closeFleekOrder(orderId: string, actorUserId: string, managerOverrideReason?: string) {
+  return runSerializable(async (tx) => {
+    const order = await tx.salesOrder.findUniqueOrThrow({ where: { id: orderId } });
+    const channel = await tx.salesChannel.findUniqueOrThrow({ where: { id: order.channelId } });
+    if (channel.flowType !== "fleek") throw new Error("This is not a Fleek order");
+    if (order.stage !== "delivered") throw new Error(`Cannot close: order is at stage "${order.stage}", not "delivered"`);
+
+    const eligibility = await fleekCloseEligibility(order, channel, { bypassWindow: !!managerOverrideReason }, tx);
+    if (!eligibility.eligible) throw new Error(`Cannot close: ${eligibility.reason}`);
+
+    // Same-value CAS (Fix 2's pattern): a concurrent second close on this
+    // same order sees count !== 1 and fails instead of double-closing.
+    const moved = await tx.salesOrder.updateMany({ where: { id: orderId, stage: "delivered" }, data: { stage: "closed", closedAt: new Date() } });
+    if (moved.count !== 1) {
+      throw new Error(`Order ${order.orderNumber} is no longer at stage "delivered" — refresh the page`);
+    }
+    await tx.auditEvent.create({
+      data: {
+        actorUserId,
+        action: managerOverrideReason ? "fleek_manual_close_early" : "fleek_close",
+        entityType: "SalesOrder",
+        entityId: order.id,
+        reason: managerOverrideReason,
+        afterJson: { deliveredAt: order.deliveredAt!.toISOString() },
+      },
+    });
+    return { closed: true };
+  });
+}
+
+/**
+ * S1. The daily cron entry point (see vercel.json's "crons" and the
+ * CRON_SECRET-gated route) — runs autoCloseFleekOrders once per active
+ * branch. An AuditEvent needs a real actorUserId, so each branch's own
+ * oldest user stands in for "the system" the same way a one-off backfill
+ * script would.
+ */
+export async function runFleekAutoCloseCron() {
+  const branches = await prisma.branch.findMany({ where: { isActive: true } });
+  const results: { branchId: string; closed: string[] }[] = [];
+  for (const branch of branches) {
+    enterBranchContext({ branchId: branch.id });
+    const actor = await prisma.user.findFirst({ orderBy: { createdAt: "asc" } });
+    if (!actor) continue;
+    const { closed } = await autoCloseFleekOrders(actor.id);
+    results.push({ branchId: branch.id, closed });
+  }
+  return results;
+}
+
+const NEEDS_ATTENTION_DEFAULTS = {
+  qc_days: 5,
+  return_days: 14,
+  payout_days: 14,
+  shipping_overage_pct: 20,
+};
+
+/** Reads one Settings-configurable number (docs/07-fleek-flow-fixes.md Fix 6), falling back to the doc's own default when unset. */
+async function needsAttentionLimit(key: keyof typeof NEEDS_ATTENTION_DEFAULTS): Promise<number> {
+  const row = await prisma.appSetting.findUnique({ where: { key: `fleek_needs_attention_${key}` } });
+  if (!row) return NEEDS_ATTENTION_DEFAULTS[key];
+  const n = Number(row.value);
+  return Number.isFinite(n) ? n : NEEDS_ATTENTION_DEFAULTS[key];
+}
+
+/**
+ * C10. Derived "needs attention" list — never a stage, just a read-time
+ * flag. docs/07-fleek-flow-fixes.md Fix 6: each rule is checked against
+ * whichever orders it actually applies to (not just dispatched/
+ * awaiting_payout — a returned-pieces or shipping problem is just as real
+ * on a delivered or closed order), using a handful of bulk queries (one
+ * per rule) rather than a query per order. Day-limits and the shipping
+ * overage % are configurable via Settings (PUT /settings/app/:key),
+ * falling back to the doc's own defaults when unset.
+ */
+export async function listNeedsAttention() {
+  const [qcDays, returnDays, payoutDays, shippingOveragePct] = await Promise.all([
+    needsAttentionLimit("qc_days"),
+    needsAttentionLimit("return_days"),
+    needsAttentionLimit("payout_days"),
+    needsAttentionLimit("shipping_overage_pct"),
+  ]);
   const now = Date.now();
   const dayMs = 24 * 60 * 60 * 1000;
+  const qcCutoff = new Date(now - qcDays * dayMs);
+  const payoutCutoff = new Date(now - payoutDays * dayMs);
+  const returnCutoff = new Date(now - returnDays * dayMs);
 
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
   const channelIds = fleekChannels.map((c) => c.id);
   if (channelIds.length === 0) return [];
 
-  const orders = await prisma.salesOrder.findMany({
-    where: { channelId: { in: channelIds }, stage: { in: ["dispatched", "awaiting_payout"] } },
-    include: { shipments: true },
-  });
-
   const flagged: { orderId: string; orderNumber: string; reason: string }[] = [];
 
-  for (const order of orders) {
-    if (order.stage === "dispatched") {
-      const lastDispatch = order.shipments.reduce<Date | null>((latest, s) => {
-        if (!s.dispatchedAt) return latest;
-        return !latest || s.dispatchedAt > latest ? s.dispatchedAt : latest;
-      }, null);
-      if (lastDispatch && now - lastDispatch.getTime() > qcDays * dayMs) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `dispatched more than ${qcDays} days ago with no QC result` });
-      }
-    }
-
-    if (order.stage === "awaiting_payout" && order.qcAt && now - order.qcAt.getTime() > payoutDays * dayMs) {
-      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `awaiting payout for more than ${payoutDays} days` });
-    }
-
-    const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-    for (const qcLine of qcLines) {
-      const outstanding = qcLine.rejectedQty.minus(qcLine.receivedBackQty);
-      if (outstanding.greaterThan(0) && qcLine.createdAt.getTime() < now - returnDays * dayMs) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `returning pieces not received ${returnDays} days after QC` });
-      }
-    }
-
-    if (order.estimatedShipping && order.actualShipping) {
-      const overage = order.actualShipping.minus(order.estimatedShipping).dividedBy(order.estimatedShipping);
-      if (overage.greaterThan(0.2)) {
-        flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: "actual shipping was more than 20% above the estimate" });
-      }
+  // Rule 1 — QC overdue: stage dispatched, last dispatch older than the limit.
+  const dispatchedOrders = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, stage: "dispatched" },
+    include: { shipments: { select: { dispatchedAt: true } } },
+  });
+  for (const order of dispatchedOrders) {
+    const lastDispatch = order.shipments.reduce<Date | null>((latest, s) => {
+      if (!s.dispatchedAt) return latest;
+      return !latest || s.dispatchedAt > latest ? s.dispatchedAt : latest;
+    }, null);
+    if (lastDispatch && lastDispatch < qcCutoff) {
+      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `dispatched more than ${qcDays} days ago with no QC result` });
     }
   }
 
+  // Rule 2 — payout overdue: stage awaiting_payout, qcAt older than the limit.
+  const overduePayoutOrders = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, stage: "awaiting_payout", qcAt: { lt: payoutCutoff } },
+  });
+  for (const order of overduePayoutOrders) {
+    flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `awaiting payout for more than ${payoutDays} days` });
+  }
+
+  // Rule 3 — returned pieces overdue: any FleekReturnBatch still outstanding, any stage.
+  const oldBatches = await prisma.fleekReturnBatch.findMany({
+    where: { order: { channelId: { in: channelIds } }, createdAt: { lt: returnCutoff } },
+    include: { order: { select: { id: true, orderNumber: true } } },
+  });
+  for (const batch of oldBatches) {
+    if (batch.qty.minus(batch.receivedQty).greaterThan(0)) {
+      flagged.push({ orderId: batch.order.id, orderNumber: batch.order.orderNumber, reason: `returning pieces not received ${returnDays} days after they were flagged` });
+    }
+  }
+
+  // Rule 4 — shipping over estimate: any stage, until "Seen".
+  const shippingOrders = await prisma.salesOrder.findMany({
+    where: {
+      channelId: { in: channelIds },
+      estimatedShipping: { not: null },
+      actualShipping: { not: null },
+      shippingReviewedAt: null,
+    },
+  });
+  for (const order of shippingOrders) {
+    const overage = order.actualShipping!.minus(order.estimatedShipping!).dividedBy(order.estimatedShipping!).times(100);
+    if (overage.greaterThan(shippingOveragePct)) {
+      flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: `actual shipping was more than ${shippingOveragePct}% above the estimate` });
+    }
+  }
+
+  // Rule 5 — a payout settlement difference (Fix 5), until "Seen".
+  const differingLines = await prisma.fleekPayoutLine.findMany({
+    where: { order: { channelId: { in: channelIds } }, differenceGbp: { not: 0 }, differenceSeenAt: null },
+    include: { order: { select: { id: true, orderNumber: true } } },
+  });
+  for (const line of differingLines) {
+    if (!line.order) continue;
+    flagged.push({ orderId: line.order.id, orderNumber: line.order.orderNumber, reason: `payout settlement differed by £${line.differenceGbp!.toString()}` });
+  }
+
+  // Rule 6 — old order (unchanged).
   const legacyOrders = await prisma.salesOrder.findMany({ where: { channelId: { in: channelIds }, legacy: true } });
   for (const order of legacyOrders) {
     flagged.push({ orderId: order.id, orderNumber: order.orderNumber, reason: "Check this old order" });
@@ -915,15 +1257,46 @@ export async function listNeedsAttention(limits?: { qcDays?: number; returnDays?
   return flagged;
 }
 
+/** Fix 6: a manager acknowledging an over-estimate shipping cost, clearing it from Needs attention. */
+export async function markShippingReviewed(orderId: string) {
+  return prisma.salesOrder.update({ where: { id: orderId }, data: { shippingReviewedAt: new Date() } });
+}
+
+/** Fix 6: a manager acknowledging a payout settlement difference, clearing it from Needs attention. */
+export async function markPayoutDifferenceSeen(payoutLineId: string) {
+  return prisma.fleekPayoutLine.update({ where: { id: payoutLineId }, data: { differenceSeenAt: new Date() } });
+}
+
+/**
+ * The amount Fleek owes for a kept-value settlement: kept value (QC-approved
+ * quantity at its net unit price) minus the commission locked at acceptance.
+ * Shared by listFleekPayoutOpenItems (the suggested amount shown on the
+ * form) and recordFleekPayout (Fix 5: what an entered amount is checked
+ * against).
+ */
+async function computeOrderSettlementExpectedGbp(db: Prisma.TransactionClient, orderId: string) {
+  const qcLines = await db.qcResultLine.findMany({ where: { orderId } });
+  const lines = await db.salesOrderLine.findMany({ where: { orderId } });
+  const lineById = new Map(lines.map((l) => [l.id, l]));
+  let keptValue = new Decimal(0);
+  for (const qcLine of qcLines) {
+    const line = lineById.get(qcLine.orderLineId);
+    if (!line) continue;
+    const netUnitPrice = netUnitPriceAfterDiscount(line.unitPrice ?? new Decimal(0), line.quantity, line.discountType, line.discountValue);
+    keptValue = keptValue.plus(qcLine.keptQty.times(netUnitPrice));
+  }
+  return keptValue;
+}
+
 /**
  * Candidates for a new Fleek payout (Part F4's pre-filled tick list):
  * awaiting_payout orders (each a potential order_settlement line — amount is
  * the kept value minus the locked commission, i.e. what Fleek owes before
  * shipping), pending fleek_deduction refunds (refund_deduction lines), and
  * any cancellation fee not yet cleared by a payout (cancellation_fee lines
- * — read from the fleek_cancel audit event, since the fee itself isn't
- * stored on the order; "not yet cleared" means no FleekPayoutLine of that
- * type references this order yet).
+ * — read from cancellationFeeGbp, stored directly on the order at
+ * cancellation; "not yet cleared" means no FleekPayoutLine of that type
+ * references this order yet).
  */
 export async function listFleekPayoutOpenItems() {
   const fleekChannels = await prisma.salesChannel.findMany({ where: { flowType: "fleek" } });
@@ -935,16 +1308,7 @@ export async function listFleekPayoutOpenItems() {
   });
   const orderSettlements = await Promise.all(
     awaitingPayoutOrders.map(async (order) => {
-      const qcLines = await prisma.qcResultLine.findMany({ where: { orderId: order.id } });
-      const lines = await prisma.salesOrderLine.findMany({ where: { orderId: order.id } });
-      const lineById = new Map(lines.map((l) => [l.id, l]));
-      let keptValue = new Decimal(0);
-      for (const qcLine of qcLines) {
-        const line = lineById.get(qcLine.orderLineId);
-        if (!line) continue;
-        const netUnitPrice = netUnitPriceAfterDiscount(line.unitPrice ?? new Decimal(0), line.quantity, line.discountType, line.discountValue);
-        keptValue = keptValue.plus(qcLine.keptQty.times(netUnitPrice));
-      }
+      const keptValue = await computeOrderSettlementExpectedGbp(prisma as unknown as Prisma.TransactionClient, order.id);
       const commission = order.commissionAmountLocked ?? new Decimal(0);
       return {
         orderId: order.id,
@@ -967,19 +1331,17 @@ export async function listFleekPayoutOpenItems() {
     suggestedAmountGbp: r.amount.negated(),
   }));
 
-  const cancelEvents = await prisma.auditEvent.findMany({
-    where: { action: "fleek_cancel", entityType: "SalesOrder" },
-    orderBy: { createdAt: "desc" },
+  // docs/07-fleek-flow-fixes.md Fix 5: the fee is stored directly on the
+  // order at cancellation time, rather than parsed back out of the
+  // fleek_cancel audit event.
+  const cancelledWithFee = await prisma.salesOrder.findMany({
+    where: { channelId: { in: channelIds }, cancellationFeeGbp: { gt: 0 } },
   });
   const cancellationFees: { orderId: string; orderNumber: string; suggestedAmountGbp: Decimal }[] = [];
-  for (const event of cancelEvents) {
-    const feeGbp = new Decimal(((event.afterJson as Record<string, unknown> | null)?.feeGbp as string | undefined) ?? "0");
-    if (feeGbp.lessThanOrEqualTo(0)) continue;
-    const order = await prisma.salesOrder.findFirst({ where: { id: event.entityId, channelId: { in: channelIds } } });
-    if (!order) continue;
+  for (const order of cancelledWithFee) {
     const alreadyCleared = await prisma.fleekPayoutLine.findFirst({ where: { orderId: order.id, type: "cancellation_fee" } });
     if (alreadyCleared) continue;
-    cancellationFees.push({ orderId: order.id, orderNumber: order.orderNumber, suggestedAmountGbp: feeGbp.negated() });
+    cancellationFees.push({ orderId: order.id, orderNumber: order.orderNumber, suggestedAmountGbp: order.cancellationFeeGbp!.negated() });
   }
 
   return { orderSettlements, refundDeductions, cancellationFees };

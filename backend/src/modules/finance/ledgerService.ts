@@ -3,6 +3,7 @@ import { prisma } from "../../lib/prisma.js";
 import { Decimal, assertEqual, sumDecimal } from "../../lib/money.js";
 import { assertPeriodNotLocked } from "./periodLockService.js";
 import { runSerializable } from "../../lib/transaction.js";
+import { netUnitPriceAfterDiscount } from "../sales/salesOrderService.js";
 
 /**
  * Finance ledger posting — DEFAULT policy, not a final accounting decision.
@@ -458,9 +459,15 @@ export async function postSaleDispatch(shipmentLineId: string, actorUserId: stri
     const pkr = await pkrCurrency(tx);
     const rate = await resolveOrderPkrRate(tx, shipmentLine.orderLine.order, pkr.id);
 
-    const unitRevenue = shipmentLine.orderLine.bundleAllocation
-      ? shipmentLine.orderLine.bundleAllocation.derivedUnitRevenue
-      : shipmentLine.orderLine.unitPrice ?? new Decimal(0);
+    // docs/07-fleek-flow-fixes.md S4: a non-Fleek dispatch used to post
+    // revenue at the raw unitPrice, ignoring any line discount — the same
+    // netUnitPriceAfterDiscount helper the Fleek flow already uses.
+    // Bundle lines are untouched: derivedUnitRevenue already is the final
+    // per-unit revenue, with no separate discount fields of its own.
+    const orderLine = shipmentLine.orderLine;
+    const unitRevenue = orderLine.bundleAllocation
+      ? orderLine.bundleAllocation.derivedUnitRevenue
+      : netUnitPriceAfterDiscount(orderLine.unitPrice ?? new Decimal(0), orderLine.quantity, orderLine.discountType, orderLine.discountValue);
     const revenue = unitRevenue.times(shipmentLine.quantity).times(rate);
     const cogs = shipmentLine.pickAllocation.costLayer.unitCost.times(shipmentLine.quantity);
 
@@ -478,6 +485,44 @@ export async function postSaleDispatch(shipmentLineId: string, actorUserId: stri
         { accountId: costOfGoodsSold.id, direction: "debit", amount: cogs, currencyId: pkr.id },
         { accountId: inventory.id, direction: "credit", amount: cogs, currencyId: pkr.id },
       );
+    }
+
+    // docs/07-fleek-flow-fixes.md S4, confirmed with the owner: commission
+    // and shipping on non-Fleek orders are recorded too, same as Fleek
+    // already does — the expense side here, the actual payout to a
+    // salesperson/platform or courier is a separate, later transaction, so
+    // the credit side is a payable rather than cash moving now.
+    const order = orderLine.order;
+    if (order.commissionType && order.commissionValue && order.commissionValue.greaterThan(0)) {
+      let commissionPerUnit: Decimal;
+      if (order.commissionType === "percentage") {
+        commissionPerUnit = unitRevenue.times(order.commissionValue.dividedBy(100));
+      } else {
+        const totalOrderQty = (
+          await tx.salesOrderLine.aggregate({ where: { orderId: order.id }, _sum: { quantity: true } })
+        )._sum.quantity ?? new Decimal(1);
+        commissionPerUnit = totalOrderQty.greaterThan(0) ? order.commissionValue.dividedBy(totalOrderQty) : new Decimal(0);
+      }
+      const commission = commissionPerUnit.times(shipmentLine.quantity).times(rate);
+      if (commission.greaterThan(0)) {
+        const marketplaceCommission = await controlAccount(tx, "MARKETPLACE_COMMISSION");
+        const accountsPayable = await controlAccount(tx, "ACCOUNTS_PAYABLE");
+        entries.push(
+          { accountId: marketplaceCommission.id, direction: "debit", amount: commission, currencyId: pkr.id },
+          { accountId: accountsPayable.id, direction: "credit", amount: commission, currencyId: pkr.id },
+        );
+      }
+    }
+    if (order.shippingPerUnit && order.shippingPerUnit.greaterThan(0)) {
+      const shipping = order.shippingPerUnit.times(shipmentLine.quantity).times(rate);
+      if (shipping.greaterThan(0)) {
+        const shippingExpense = await controlAccount(tx, "SHIPPING_EXPENSE");
+        const accountsPayable = await controlAccount(tx, "ACCOUNTS_PAYABLE");
+        entries.push(
+          { accountId: shippingExpense.id, direction: "debit", amount: shipping, currencyId: pkr.id },
+          { accountId: accountsPayable.id, direction: "credit", amount: shipping, currencyId: pkr.id },
+        );
+      }
     }
 
     return postBalancedWithin(tx, {

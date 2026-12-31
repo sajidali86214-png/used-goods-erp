@@ -84,7 +84,7 @@ describe("Fleek order flow worked example (docs/06-fleek-order-flow.md Part E)",
     expect((await getAccountBalance(commissionAccount.id)).minus(commissionBefore).toNumber()).toBe(11250);
 
     // 3 rejected pieces are sitting in returning_from_fleek; receive them back to saleable at original cost/grade.
-    await receiveReturnedPieces(orderA.id, [{ orderLineId: lineA.id, qty: 3, gradeId: gradeA.id, binId: bin.id }], user.id);
+    await receiveReturnedPieces(orderA.id, [{ orderLineId: lineA.id, grades: [{ gradeId: gradeA.id, binId: bin.id, qty: 3 }] }], user.id);
     const saleableStates = await prisma.stockState.findMany({ where: { productId: productA.id, state: "saleable", gradeId: gradeA.id } });
     const saleableTotal = saleableStates.reduce((sum, s) => sum.plus(s.onHandQty), new Decimal(0));
     expect(saleableTotal.toNumber()).toBe(3); // the 3 rejected pieces, now back as saleable stock

@@ -12,7 +12,7 @@ import {
   updateOrderStatus,
   setOrderExchangeRate,
   attachDerivedStatus,
-  deriveOrderTab,
+  recomputeOrderStage,
   type OrderTab,
 } from "./salesOrderService.js";
 import { lockExchangeRate } from "../finance/currencyService.js";
@@ -43,7 +43,9 @@ import {
   markDelivered,
   recordPostDeliveryRefund,
   listNeedsAttention,
-  autoCloseFleekOrders,
+  closeFleekOrder,
+  runFleekAutoCloseCron,
+  markShippingReviewed,
 } from "./fleekFlowService.js";
 
 const createOrderSchema = z.object({
@@ -233,7 +235,12 @@ const fleekQcSchema = z.object({
 
 const fleekReturnedPiecesSchema = z.object({
   lines: z
-    .array(z.object({ orderLineId: z.string().uuid(), qty: z.number().positive(), gradeId: z.string().uuid(), binId: z.string().uuid() }))
+    .array(
+      z.object({
+        orderLineId: z.string().uuid(),
+        grades: z.array(z.object({ gradeId: z.string().uuid(), binId: z.string().uuid(), qty: z.number().positive() })).min(1),
+      }),
+    )
     .min(1),
 });
 
@@ -253,38 +260,35 @@ const fleekRefundSchema = z.object({
   reason: z.string().min(1),
 });
 
+const closeFleekOrderSchema = z.object({
+  reason: z.string().min(1).optional(), // only a manager closing early needs one — see closeFleekOrder
+});
+
 export async function salesRoutes(app: FastifyInstance) {
   // One tab taxonomy for every channel (the owner's call — see deriveOrderTab):
-  // a Fleek order's own stage IS the tab; every other channel's tab is
-  // derived from the same orderStatus the rest of this page already shows.
-  // "refunds" and "needs_attention" are cross-cutting flags, not stages —
-  // an order can be e.g. both "delivered" and have an open refund.
-  async function classifyOrders<T extends { id: string; channelId: string; status: string; qcStatus: string; paymentStatus: string; stage: string; lines: { id: string; quantity: unknown }[] }>(
-    orders: T[],
-  ) {
-    const channels = await prisma.salesChannel.findMany({ where: { id: { in: [...new Set(orders.map((o) => o.channelId))] } } });
-    const flowTypeByChannelId = new Map(channels.map((c) => [c.id, c.flowType]));
+  // a Fleek order's own stage IS the tab; every other channel's tab is kept
+  // in sync with the same taxonomy by recomputeOrderStage (Fix 7), so
+  // `stage` is directly the tab for every order, with no per-order
+  // derivation needed to filter or paginate by it.
 
-    const openRefundOrderIds = new Set(
-      (await prisma.refund.findMany({ where: { status: { in: ["pending", "partially_refunded"] } }, select: { orderId: true } })).map(
-        (r) => r.orderId,
-      ),
-    );
-    const needsAttentionOrderIds = new Set((await listNeedsAttention()).map((f) => f.orderId));
+  async function fleekChannelIds(): Promise<string[]> {
+    return (await prisma.salesChannel.findMany({ where: { flowType: "fleek" }, select: { id: true } })).map((c) => c.id);
+  }
 
-    return Promise.all(
-      orders.map(async (order) => {
-        const flowType = flowTypeByChannelId.get(order.channelId) ?? "simple";
-        const tab = await deriveOrderTab(order as Parameters<typeof deriveOrderTab>[0], flowType);
-        return {
-          order,
-          isFleek: flowType === "fleek",
-          tab,
-          hasOpenRefund: openRefundOrderIds.has(order.id),
-          needsAttention: needsAttentionOrderIds.has(order.id),
-        };
-      }),
-    );
+  // "refunds" is a cross-cutting flag, not a stage — an order can be e.g.
+  // both "delivered" and have an open refund or outstanding return pieces.
+  // docs/07-fleek-flow-fixes.md Fix 7: one bulk query (well, two unioned),
+  // never a query per order.
+  async function refundOrOutstandingReturnOrderIds(): Promise<string[]> {
+    const [refunds, returnBatches] = await Promise.all([
+      prisma.refund.findMany({ where: { status: { in: ["pending", "partially_refunded"] } }, select: { orderId: true } }),
+      prisma.fleekReturnBatch.findMany({ select: { orderId: true, qty: true, receivedQty: true } }),
+    ]);
+    const ids = new Set(refunds.map((r) => r.orderId));
+    for (const b of returnBatches) {
+      if (b.qty.minus(b.receivedQty).greaterThan(0)) ids.add(b.orderId);
+    }
+    return [...ids];
   }
 
   app.get(
@@ -304,32 +308,54 @@ export async function salesRoutes(app: FastifyInstance) {
             ],
           }
         : {};
-      const where = { ...channelFilter, ...searchFilter };
 
-      const candidates = await prisma.salesOrder.findMany({
-        where,
-        include: { customer: true, lines: true },
-        orderBy: { createdAt: "desc" },
-      });
+      // docs/07-fleek-flow-fixes.md Fix 7: filtered and paginated in the
+      // database — `stage` is kept correct for every order (Fleek's own
+      // engine, or recomputeOrderStage for everything else), so a tab
+      // filter is a plain indexed `where`, not a full-table re-derivation.
+      // "refunds"/"needs_attention" only run their own (still bulk, not
+      // per-order) lookup when that specific tab is actually requested.
+      let orderIdFilter: string[] | undefined;
+      if (query.tab === "refunds") {
+        orderIdFilter = await refundOrOutstandingReturnOrderIds();
+      } else if (query.tab === "needs_attention") {
+        orderIdFilter = (await listNeedsAttention()).map((f) => f.orderId);
+      }
+      const where = {
+        ...channelFilter,
+        ...searchFilter,
+        ...(query.tab && query.tab !== "all" && query.tab !== "refunds" && query.tab !== "needs_attention" ? { stage: query.tab } : {}),
+        ...(orderIdFilter ? { id: { in: orderIdFilter } } : {}),
+      };
 
-      const classified = await classifyOrders(candidates);
-      const filtered = classified.filter((c) => {
-        if (!query.tab || query.tab === "all") return true;
-        if (query.tab === "refunds") return c.hasOpenRefund;
-        if (query.tab === "needs_attention") return c.needsAttention;
-        return c.tab === query.tab;
-      });
+      const [total, candidates] = await Promise.all([
+        prisma.salesOrder.count({ where }),
+        prisma.salesOrder.findMany({
+          where,
+          include: { customer: true, lines: true },
+          orderBy: { createdAt: "desc" },
+          skip: (page - 1) * pageSize,
+          take: pageSize,
+        }),
+      ]);
 
-      const total = filtered.length;
-      const page_ = filtered.slice((page - 1) * pageSize, page * pageSize);
+      const channels = await prisma.salesChannel.findMany({ where: { id: { in: [...new Set(candidates.map((c) => c.channelId))] } } });
+      const flowTypeByChannelId = new Map(channels.map((c) => [c.id, c.flowType]));
+      // Shown as a cross-cutting badge on every row when we're already
+      // looking at that specific tab (the filter IS the flag); left off on
+      // every other tab rather than re-running these lookups for every page view.
+      const flaggedIds = query.tab === "refunds" || query.tab === "needs_attention" ? new Set(orderIdFilter) : null;
+
+      // attachDerivedStatus/computeOrderCostSummary only run for the page's
+      // own rows (bounded by pageSize), never for every order in the table.
       const rows = await Promise.all(
-        page_.map(async ({ order, tab, isFleek, hasOpenRefund, needsAttention }) => ({
+        candidates.map(async (order) => ({
           ...(await attachDerivedStatus(order)),
           costSummary: computeOrderCostSummary(order),
-          tab,
-          isFleek,
-          hasOpenRefund,
-          needsAttention,
+          tab: order.stage,
+          isFleek: flowTypeByChannelId.get(order.channelId) === "fleek",
+          hasOpenRefund: query.tab === "refunds" ? (flaggedIds?.has(order.id) ?? false) : false,
+          needsAttention: query.tab === "needs_attention" ? (flaggedIds?.has(order.id) ?? false) : false,
         })),
       );
       return { orders: rows, total, page, pageSize };
@@ -338,43 +364,56 @@ export async function salesRoutes(app: FastifyInstance) {
 
   // Order counts per tab, for the Sales Orders list page's tab bar (Part F)
   // — split by Fleek vs other channels, since this is one list for every
-  // channel, not a separate Fleek page (see deriveOrderTab).
+  // channel, not a separate Fleek page. docs/07-fleek-flow-fixes.md Fix 7:
+  // a handful of bulk queries (two groupBys plus the refunds/needs-attention
+  // lookups), never a query — or a full re-derivation — per order, and no
+  // 3-year cutoff since nothing here scales with order age anymore.
   app.get(
     "/sales/orders/stage-counts",
     { preHandler: requirePermission("order.create") },
     async () => {
-      // classifyOrders re-derives status per non-Fleek order (a query per
-      // line, plus more), so running it over every order ever placed makes
-      // this tab bar slower every month. Bounding to recent orders keeps it
-      // fast; a tab's count can then miss an order older than this window,
-      // which only matters for a long-settled (closed/cancelled/delivered)
-      // order nobody is tracking by tab count anymore — the orders list
-      // itself (GET /sales/orders) has no such limit.
-      const threeYearsAgo = new Date();
-      threeYearsAgo.setFullYear(threeYearsAgo.getFullYear() - 3);
-      const orders = await prisma.salesOrder.findMany({ where: { createdAt: { gte: threeYearsAgo } }, include: { lines: true } });
-      const classified = await classifyOrders(orders);
+      const channelIds = await fleekChannelIds();
+      const [totalAll, totalFleek, byStageAll, byStageFleek, refundOrReturnIds, needsAttention] = await Promise.all([
+        prisma.salesOrder.count(),
+        prisma.salesOrder.count({ where: { channelId: { in: channelIds } } }),
+        prisma.salesOrder.groupBy({ by: ["stage"], _count: { _all: true } }),
+        prisma.salesOrder.groupBy({ by: ["stage"], _count: { _all: true }, where: { channelId: { in: channelIds } } }),
+        refundOrOutstandingReturnOrderIds(),
+        listNeedsAttention(),
+      ]);
 
-      const tabs: (OrderTab | "refunds" | "needs_attention")[] = [
-        "accepted",
-        "dispatched",
-        "awaiting_payout",
-        "in_transit",
-        "delivered",
-        "cancelled",
-        "closed",
-        "refunds",
-        "needs_attention",
-      ];
+      const totalByStage = new Map(byStageAll.map((r) => [r.stage, r._count._all]));
+      const fleekByStage = new Map(byStageFleek.map((r) => [r.stage, r._count._all]));
+
+      // The refunds/needs-attention flags are cross-cutting, so a Fleek/
+      // other split for them (unlike every real stage) needs one lookup of
+      // which channel each flagged order belongs to — still bounded by how
+      // many orders are actually flagged, never by the whole table.
+      const flaggedIds = [...new Set([...refundOrReturnIds, ...needsAttention.map((f) => f.orderId)])];
+      const flaggedOrders = flaggedIds.length > 0 ? await prisma.salesOrder.findMany({ where: { id: { in: flaggedIds } }, select: { id: true, channelId: true } }) : [];
+      const channelByOrderId = new Map(flaggedOrders.map((o) => [o.id, o.channelId]));
+      const isFleekOrder = (orderId: string) => channelIds.includes(channelByOrderId.get(orderId) ?? "");
+
+      const tabs: OrderTab[] = ["accepted", "dispatched", "awaiting_payout", "in_transit", "delivered", "cancelled", "closed"];
       const counts: Record<string, { total: number; fleek: number; other: number }> = {
-        all: { total: classified.length, fleek: classified.filter((c) => c.isFleek).length, other: classified.filter((c) => !c.isFleek).length },
+        all: { total: totalAll, fleek: totalFleek, other: totalAll - totalFleek },
       };
       for (const tab of tabs) {
-        const inTab = classified.filter((c) =>
-          tab === "refunds" ? c.hasOpenRefund : tab === "needs_attention" ? c.needsAttention : c.tab === tab,
-        );
-        counts[tab] = { total: inTab.length, fleek: inTab.filter((c) => c.isFleek).length, other: inTab.filter((c) => !c.isFleek).length };
+        const total = totalByStage.get(tab) ?? 0;
+        const fleek = fleekByStage.get(tab) ?? 0;
+        counts[tab] = { total, fleek, other: total - fleek };
       }
+      const refundFleekCount = refundOrReturnIds.filter(isFleekOrder).length;
+      counts.refunds = { total: refundOrReturnIds.length, fleek: refundFleekCount, other: refundOrReturnIds.length - refundFleekCount };
+      // listNeedsAttention can flag the same order more than once (several
+      // reasons at once) — count distinct orders, not flag entries.
+      const needsAttentionOrderIds = [...new Set(needsAttention.map((f) => f.orderId))];
+      const needsAttentionFleekCount = needsAttentionOrderIds.filter(isFleekOrder).length;
+      counts.needs_attention = {
+        total: needsAttentionOrderIds.length,
+        fleek: needsAttentionFleekCount,
+        other: needsAttentionOrderIds.length - needsAttentionFleekCount,
+      };
       return counts;
     },
   );
@@ -400,6 +439,7 @@ export async function salesRoutes(app: FastifyInstance) {
           returnRequests: true,
           refunds: true,
           qcResultLines: true,
+          fleekReturnBatches: true,
         },
       });
       if (!order) return reply.code(404).send({ error: "not_found" });
@@ -427,6 +467,13 @@ export async function salesRoutes(app: FastifyInstance) {
       const body = createOrderSchema.parse(request.body);
       const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: body.channelId } });
       const isFleek = channel.flowType === "fleek";
+
+      // docs/07-fleek-flow-fixes.md S2: Fleek's own id for the order is the
+      // only way to reconcile it against Fleek's dashboard/payouts later —
+      // every other channel can live without one.
+      if (isFleek && !body.externalOrderId) {
+        return reply.code(400).send({ error: "externalOrderId is required for a Fleek order" });
+      }
 
       const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
       let exchangeRateSnapshotId: string | undefined;
@@ -703,6 +750,12 @@ export async function salesRoutes(app: FastifyInstance) {
       // autoFulfilAndDispatchOrder deliberately leaves alone; without this it
       // would silently repeat the "no transaction showing in accounts" bug.
       await postSaleDispatch(result.shipmentLine.id, request.authUser!.id);
+      // docs/07-fleek-flow-fixes.md Fix 7 ponytail-review finding: this route
+      // is the other place (besides autoFulfilAndDispatchOrder) a dispatch
+      // can happen, so it needs the same stage resync — otherwise an order
+      // dispatched through the manual picker never moves off its old tab.
+      const orderLine = await prisma.salesOrderLine.findUniqueOrThrow({ where: { id: result.shipmentLine.orderLineId } });
+      await recomputeOrderStage(orderLine.orderId);
       return reply.code(201).send(result);
     },
   );
@@ -881,17 +934,51 @@ export async function salesRoutes(app: FastifyInstance) {
     },
   );
 
-  // Manual trigger for C9's close-eligibility check — same function as the
-  // (not-yet-scheduled) daily cron, scoped here to report on just this one
-  // order rather than every Fleek order at once.
+  // Manual trigger for C9's close-eligibility check, scoped to just this
+  // one order (docs/07-fleek-flow-fixes.md S1: this used to run
+  // autoCloseFleekOrders and silently close every other eligible order
+  // too). A manager can pass a reason to close before the refund window
+  // ends; an open refund or pieces still returning still block it.
   app.post(
     "/sales/orders/:id/fleek/close-now",
     { preHandler: requirePermission("order.dispatch") },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const { closed } = await autoCloseFleekOrders(request.authUser!.id);
-      return reply.send({ closed: closed.includes(id) });
+      const body = closeFleekOrderSchema.parse(request.body ?? {});
+      const result = await closeFleekOrder(id, request.authUser!.id, body.reason);
+      return reply.send(result);
     },
   );
 
+  // Triggered by Vercel Cron (see vercel.json's "crons" entry) once a day —
+  // there's no logged-in user on a cron request, so this checks
+  // CRON_SECRET directly instead of going through requirePermission.
+  // Header-only: no query-string fallback, so the secret never ends up in
+  // a URL (server access logs, browser history).
+  app.get("/sales/fleek/auto-close", async (request, reply) => {
+    const expected = process.env.CRON_SECRET;
+    if (!expected) {
+      return reply.code(500).send({ error: "CRON_SECRET is not configured" });
+    }
+    const header = request.headers.authorization;
+    const bearerToken = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
+    if (bearerToken !== expected) {
+      return reply.code(401).send({ error: "unauthorized" });
+    }
+
+    const results = await runFleekAutoCloseCron();
+    return reply.send({ results });
+  });
+
+  // docs/07-fleek-flow-fixes.md Fix 6: acknowledges an over-estimate
+  // shipping cost so it stops showing up in Needs attention.
+  app.post(
+    "/sales/orders/:id/fleek/shipping-reviewed",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const result = await markShippingReviewed(id);
+      return reply.send(result);
+    },
+  );
 }

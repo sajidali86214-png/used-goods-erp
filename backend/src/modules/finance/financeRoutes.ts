@@ -21,7 +21,7 @@ import { postManualAdjustment } from "../admin/deletionService.js";
 import { mediaUrl } from "../media/storage.js";
 import { prisma } from "../../lib/prisma.js";
 import { Decimal } from "../../lib/money.js";
-import { recordFleekPayout, listFleekPayoutOpenItems } from "../sales/fleekFlowService.js";
+import { recordFleekPayout, listFleekPayoutOpenItems, markPayoutDifferenceSeen } from "../sales/fleekFlowService.js";
 
 /** receiptMediaAssetId is a plain reference (no Prisma relation), so attaching a viewable URL needs its own batch lookup rather than an `include`. */
 async function attachReceiptUrls<T extends { receiptMediaAssetId: string | null }>(rows: T[]): Promise<(T & { receiptUrl: string | null })[]> {
@@ -81,12 +81,15 @@ const fleekPayoutSchema = z.object({
   receivingAccountId: z.string().uuid(),
   reference: z.string().optional(),
   notes: z.string().optional(),
+  manualRateGbpToPkr: z.number().positive().optional(),
+  manualRateReason: z.string().optional(),
   lines: z
     .array(
       z.object({
         orderId: z.string().uuid().optional(),
         type: z.enum(["order_settlement", "shipping", "refund_deduction", "cancellation_fee", "other_deduction"]),
         amountGbp: z.number(),
+        differenceReason: z.string().optional(),
       }),
     )
     .min(1),
@@ -216,10 +219,9 @@ export async function financeRoutes(app: FastifyInstance) {
 
   // Triggered by Vercel Cron (see vercel.json's "crons" entry) once a day —
   // there's no logged-in user on a cron request, so this checks CRON_SECRET
-  // directly instead of going through requirePermission. Accepts the secret
-  // either as a Bearer header (in case Vercel's own cron auth sends one) or
-  // as a query param (guaranteed to work since the cron path itself is ours
-  // to configure in vercel.json) — whichever arrives, if either.
+  // directly instead of going through requirePermission. Header-only: no
+  // query-string fallback, so the secret never ends up in a URL (server
+  // access logs, browser history) — docs/07-fleek-flow-fixes.md S1.
   app.get("/finance/exchange-rates/refresh-live", async (request, reply) => {
     const expected = process.env.CRON_SECRET;
     if (!expected) {
@@ -227,8 +229,7 @@ export async function financeRoutes(app: FastifyInstance) {
     }
     const header = request.headers.authorization;
     const bearerToken = header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
-    const queryToken = (request.query as { secret?: string }).secret;
-    if (bearerToken !== expected && queryToken !== expected) {
+    if (bearerToken !== expected) {
       return reply.code(401).send({ error: "unauthorized" });
     }
 
@@ -398,6 +399,18 @@ export async function financeRoutes(app: FastifyInstance) {
       const body = fleekPayoutSchema.parse(request.body);
       const payout = await recordFleekPayout(body, request.authUser!.id);
       return reply.code(201).send(payout);
+    },
+  );
+
+  // docs/07-fleek-flow-fixes.md Fix 6: acknowledges a payout settlement
+  // difference so it stops showing up in Needs attention.
+  app.post(
+    "/finance/fleek-payout-lines/:id/difference-seen",
+    { preHandler: requirePermission("finance.payment") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const line = await markPayoutDifferenceSeen(id);
+      return reply.send(line);
     },
   );
 }

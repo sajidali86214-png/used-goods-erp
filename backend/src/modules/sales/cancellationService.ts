@@ -1,8 +1,10 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma.js";
 import { runSerializable } from "../../lib/transaction.js";
 import { Decimal, assertNonNegative, sumDecimal } from "../../lib/money.js";
 import { totalDispatchedForPick, totalDispatchedForLine } from "./dispatchService.js";
 import { postCancellationFee } from "../finance/ledgerService.js";
+import { recomputeOrderStage } from "./salesOrderService.js";
 
 interface CancelInput {
   reservationId: string;
@@ -23,8 +25,8 @@ interface CancelInput {
  * is still only reserved (never picked) and whichever part was picked but
  * not yet dispatched — acceptance test #9.
  */
-export async function cancelReservedOrPickedQuantity(input: CancelInput) {
-  return runSerializable(async (tx) => {
+export async function cancelReservedOrPickedQuantity(input: CancelInput, outerTx?: Prisma.TransactionClient) {
+  const body = async (tx: Prisma.TransactionClient) => {
     const qty = new Decimal(input.quantity);
 
     const reservation = await tx.reservation.findUniqueOrThrow({
@@ -166,7 +168,8 @@ export async function cancelReservedOrPickedQuantity(input: CancelInput) {
     });
 
     return { cancellation, fromPicked, fromReservedUnpicked };
-  });
+  };
+  return outerTx ? body(outerTx) : runSerializable(body);
 }
 
 interface CancelOrderInput {
@@ -271,6 +274,10 @@ export async function cancelOrder(input: CancelOrderInput) {
       afterJson: { lines: lineResults, feeCancellationId, orderFullyCancelled: !anyDispatched },
     },
   });
+
+  // docs/07-fleek-flow-fixes.md Fix 7: a no-op for a Fleek order (never
+  // reaches this generic cancel path — it has its own cancelFleekOrder).
+  await recomputeOrderStage(order.id);
 
   return { lines: lineResults, orderFullyCancelled: !anyDispatched, feeCancellationId };
 }
