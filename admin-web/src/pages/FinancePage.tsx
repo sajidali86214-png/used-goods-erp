@@ -6,6 +6,7 @@ import { useDraft } from "../lib/useDraft";
 import { DraftStatus } from "../components/DraftStatus";
 import { useAuth } from "../auth/AuthContext";
 import { PhotoCapture, PhotoThumbnails, type UploadedPhoto } from "../components/PhotoCapture";
+import { labelFor } from "../lib/labels";
 
 interface Account {
   id: string;
@@ -27,8 +28,17 @@ interface Order {
   currencyId: string;
 }
 
+type FinanceTab = "expenses" | "expense-detail" | "receipts" | "balances" | "ledger" | "fleek-payouts";
+const FINANCE_TABS: FinanceTab[] = ["expenses", "expense-detail", "receipts", "balances", "ledger", "fleek-payouts"];
+
 export function FinancePage() {
-  const [tab, setTab] = useState<"expenses" | "expense-detail" | "receipts" | "balances" | "ledger">("expenses");
+  // Deep-linkable via ?tab=... (e.g. from the Sales Orders page's "Record
+  // payout" action) without pulling in useSearchParams for the rest of this
+  // page's own tab state, which stays local like every other tab here.
+  const [tab, setTab] = useState<FinanceTab>(() => {
+    const requested = new URLSearchParams(window.location.search).get("tab");
+    return (FINANCE_TABS as string[]).includes(requested ?? "") ? (requested as FinanceTab) : "expenses";
+  });
   const accounts = useFetch<Account[]>("/settings/accounts");
   const currencies = useFetch<Currency[]>("/settings/currencies");
 
@@ -51,6 +61,9 @@ export function FinancePage() {
         <button className={tab === "ledger" ? "active" : ""} onClick={() => setTab("ledger")}>
           Ledger
         </button>
+        <button className={tab === "fleek-payouts" ? "active" : ""} onClick={() => setTab("fleek-payouts")}>
+          Fleek Payouts
+        </button>
       </div>
 
       {tab === "expenses" && (
@@ -63,6 +76,7 @@ export function FinancePage() {
       {tab === "receipts" && <ReceiptForm accounts={accounts.data ?? []} currencies={currencies.data ?? []} />}
       {tab === "balances" && <AccountBalances accounts={accounts.data ?? []} />}
       {tab === "ledger" && <LedgerTab accounts={accounts.data ?? []} />}
+      {tab === "fleek-payouts" && <FleekPayoutsTab accounts={accounts.data ?? []} currencies={currencies.data ?? []} />}
     </div>
   );
 }
@@ -88,6 +102,331 @@ interface Statement {
   moneyIn: string;
   moneyOut: string;
   lines: StatementLine[];
+}
+
+interface FleekOrderSettlement {
+  orderId: string;
+  orderNumber: string;
+  bundleType: string | null;
+  estimatedShipping: string | null;
+  suggestedAmountGbp: string;
+}
+interface FleekRefundDeduction {
+  orderId: string;
+  orderNumber: string;
+  refundId: string;
+  suggestedAmountGbp: string;
+}
+interface FleekCancellationFee {
+  orderId: string;
+  orderNumber: string;
+  suggestedAmountGbp: string;
+}
+interface FleekOpenItems {
+  orderSettlements: FleekOrderSettlement[];
+  refundDeductions: FleekRefundDeduction[];
+  cancellationFees: FleekCancellationFee[];
+}
+interface FleekPayout {
+  id: string;
+  payoutDate: string;
+  amountGbp: string;
+  reference: string | null;
+  lines: { id: string; orderId: string | null; type: string; amountGbp: string }[];
+}
+
+function FleekPayoutsTab({ accounts, currencies }: { accounts: Account[]; currencies: Currency[] }) {
+  const openItems = useFetch<FleekOpenItems>("/finance/fleek-payouts/open-items");
+  const payouts = useFetch<FleekPayout[]>("/finance/fleek-payouts");
+  const gbp = currencies.find((c) => c.code === "GBP");
+  const gbpAccounts = accounts.filter((a) => a.currencyId === gbp?.id);
+
+  const [payoutDate, setPayoutDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [amountGbp, setAmountGbp] = useState("");
+  const [receivingAccountId, setReceivingAccountId] = useState("");
+  const [reference, setReference] = useState("");
+  const [notes, setNotes] = useState("");
+  const [selectedSettlements, setSelectedSettlements] = useState<Set<string>>(new Set());
+  const [shippingByOrder, setShippingByOrder] = useState<Record<string, string>>({});
+  const [selectedRefunds, setSelectedRefunds] = useState<Set<string>>(new Set());
+  const [selectedCancellations, setSelectedCancellations] = useState<Set<string>>(new Set());
+  const [otherDeductions, setOtherDeductions] = useState<{ amountGbp: string; note: string }[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const items = openItems.data ?? { orderSettlements: [], refundDeductions: [], cancellationFees: [] };
+
+  function toggle(set: Set<string>, setSet: (s: Set<string>) => void, key: string) {
+    const next = new Set(set);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setSet(next);
+  }
+
+  const lines: { orderId?: string; type: string; amountGbp: number }[] = [];
+  for (const s of items.orderSettlements) {
+    if (!selectedSettlements.has(s.orderId)) continue;
+    lines.push({ orderId: s.orderId, type: "order_settlement", amountGbp: Number(s.suggestedAmountGbp) });
+    const shipping = Number(shippingByOrder[s.orderId] ?? 0);
+    if (s.bundleType === "custom" && shipping > 0) {
+      lines.push({ orderId: s.orderId, type: "shipping", amountGbp: -shipping });
+    }
+  }
+  for (const r of items.refundDeductions) {
+    if (!selectedRefunds.has(r.refundId)) continue;
+    lines.push({ orderId: r.orderId, type: "refund_deduction", amountGbp: Number(r.suggestedAmountGbp) });
+  }
+  for (const c of items.cancellationFees) {
+    if (!selectedCancellations.has(c.orderId)) continue;
+    lines.push({ orderId: c.orderId, type: "cancellation_fee", amountGbp: Number(c.suggestedAmountGbp) });
+  }
+  for (const d of otherDeductions) {
+    if (Number(d.amountGbp) > 0) lines.push({ type: "other_deduction", amountGbp: -Number(d.amountGbp) });
+  }
+
+  const selectedTotal = lines.reduce((sum, l) => sum + l.amountGbp, 0);
+  const payoutAmountNum = Number(amountGbp) || 0;
+  const difference = payoutAmountNum - selectedTotal;
+  const balanced = Math.abs(difference) < 0.005;
+  const otherDeductionsMissingNote = otherDeductions.some((d) => Number(d.amountGbp) > 0 && !d.note.trim());
+
+  async function handleSubmit() {
+    setError(null);
+    setSuccess(null);
+    setSubmitting(true);
+    try {
+      const otherNotes = otherDeductions
+        .filter((d) => Number(d.amountGbp) > 0)
+        .map((d) => `Other deduction £${d.amountGbp}: ${d.note}`);
+      await api.post("/finance/fleek-payouts", {
+        payoutDate: new Date(payoutDate).toISOString(),
+        amountGbp: payoutAmountNum,
+        receivingAccountId,
+        reference: reference || undefined,
+        notes: [notes, ...otherNotes].filter(Boolean).join(" | ") || undefined,
+        lines,
+      });
+      setSuccess("Payout recorded.");
+      setSelectedSettlements(new Set());
+      setSelectedRefunds(new Set());
+      setSelectedCancellations(new Set());
+      setOtherDeductions([]);
+      setShippingByOrder({});
+      setAmountGbp("");
+      setReference("");
+      setNotes("");
+      openItems.reload();
+      payouts.reload();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not record this payout");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div>
+      <div className="panel">
+        <h3>Record a Fleek payout</h3>
+        {error && <div className="error-banner">{error}</div>}
+        {success && <div className="success-banner">{success}</div>}
+        <div className="form-row">
+          <div className="field">
+            <label>Payout date</label>
+            <input type="date" value={payoutDate} onChange={(e) => setPayoutDate(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Amount (£)</label>
+            <input type="number" min={0} step="0.01" value={amountGbp} onChange={(e) => setAmountGbp(e.target.value)} />
+          </div>
+          <div className="field">
+            <label>Receiving account</label>
+            <select value={receivingAccountId} onChange={(e) => setReceivingAccountId(e.target.value)}>
+              <option value="">Select...</option>
+              {gbpAccounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label>Reference (optional)</label>
+            <input value={reference} onChange={(e) => setReference(e.target.value)} />
+          </div>
+        </div>
+
+        <h4>Open items</h4>
+        {items.orderSettlements.length === 0 && items.refundDeductions.length === 0 && items.cancellationFees.length === 0 && (
+          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>Nothing open right now.</p>
+        )}
+        {items.orderSettlements.length > 0 && (
+          <table>
+            <thead>
+              <tr>
+                <th></th>
+                <th>Order</th>
+                <th>Settlement (£)</th>
+                <th>Bundle</th>
+                <th>Actual shipping (£)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.orderSettlements.map((s) => (
+                <tr key={s.orderId}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedSettlements.has(s.orderId)}
+                      onChange={() => toggle(selectedSettlements, setSelectedSettlements, s.orderId)}
+                    />
+                  </td>
+                  <td>{s.orderNumber}</td>
+                  <td>{Number(s.suggestedAmountGbp).toFixed(2)}</td>
+                  <td>{labelFor(s.bundleType)}</td>
+                  <td>
+                    {s.bundleType === "custom" && (
+                      <input
+                        type="number"
+                        style={{ width: 80 }}
+                        min={0}
+                        step="0.01"
+                        placeholder={s.estimatedShipping ? `est. ${Number(s.estimatedShipping).toFixed(2)}` : ""}
+                        value={shippingByOrder[s.orderId] ?? ""}
+                        onChange={(e) => setShippingByOrder((v) => ({ ...v, [s.orderId]: e.target.value }))}
+                        disabled={!selectedSettlements.has(s.orderId)}
+                      />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {items.refundDeductions.length > 0 && (
+          <table style={{ marginTop: 8 }}>
+            <thead>
+              <tr>
+                <th></th>
+                <th>Order</th>
+                <th>Refund deduction (£)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.refundDeductions.map((r) => (
+                <tr key={r.refundId}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedRefunds.has(r.refundId)}
+                      onChange={() => toggle(selectedRefunds, setSelectedRefunds, r.refundId)}
+                    />
+                  </td>
+                  <td>{r.orderNumber}</td>
+                  <td>{Number(r.suggestedAmountGbp).toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {items.cancellationFees.length > 0 && (
+          <table style={{ marginTop: 8 }}>
+            <thead>
+              <tr>
+                <th></th>
+                <th>Order</th>
+                <th>Cancellation fee (£)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.cancellationFees.map((c) => (
+                <tr key={c.orderId}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedCancellations.has(c.orderId)}
+                      onChange={() => toggle(selectedCancellations, setSelectedCancellations, c.orderId)}
+                    />
+                  </td>
+                  <td>{c.orderNumber}</td>
+                  <td>{Number(c.suggestedAmountGbp).toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        <h4>Other deductions</h4>
+        {otherDeductions.map((d, i) => (
+          <div key={i} className="form-row">
+            <div className="field" style={{ maxWidth: 120 }}>
+              <label>Amount (£)</label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={d.amountGbp}
+                onChange={(e) => setOtherDeductions((v) => v.map((x, j) => (j === i ? { ...x, amountGbp: e.target.value } : x)))}
+              />
+            </div>
+            <div className="field">
+              <label>Note (required)</label>
+              <input
+                value={d.note}
+                onChange={(e) => setOtherDeductions((v) => v.map((x, j) => (j === i ? { ...x, note: e.target.value } : x)))}
+              />
+            </div>
+            <button type="button" className="secondary" onClick={() => setOtherDeductions((v) => v.filter((_, j) => j !== i))}>
+              Remove
+            </button>
+          </div>
+        ))}
+        <button type="button" className="secondary" onClick={() => setOtherDeductions((v) => [...v, { amountGbp: "", note: "" }])}>
+          + Add other deduction
+        </button>
+
+        <div className="field" style={{ marginTop: 12 }}>
+          <label>Notes (optional)</label>
+          <input value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </div>
+
+        <p style={{ marginTop: 12, fontWeight: balanced ? undefined : 700, color: balanced ? undefined : "var(--danger)" }}>
+          Selected £{selectedTotal.toFixed(2)} · Payout £{payoutAmountNum.toFixed(2)} · Difference £{difference.toFixed(2)}
+        </p>
+        <button
+          disabled={submitting || !balanced || !receivingAccountId || !amountGbp || lines.length === 0 || otherDeductionsMissingNote}
+          onClick={handleSubmit}
+        >
+          {submitting ? "Saving..." : "Record payout"}
+        </button>
+      </div>
+
+      <div className="panel">
+        <h3>Past payouts</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Amount (£)</th>
+              <th>Reference</th>
+              <th>Lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            {payouts.data?.map((p) => (
+              <tr key={p.id}>
+                <td>{new Date(p.payoutDate).toLocaleDateString()}</td>
+                <td>{Number(p.amountGbp).toFixed(2)}</td>
+                <td>{p.reference ?? "—"}</td>
+                <td>{p.lines.length}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 function LedgerTab({ accounts }: { accounts: Account[] }) {

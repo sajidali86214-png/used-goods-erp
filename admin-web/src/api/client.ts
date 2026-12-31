@@ -17,13 +17,23 @@ export class ApiError extends Error {
   status: number;
   body: unknown;
   constructor(status: number, body: unknown) {
-    super(typeof body === "object" && body && "error" in body ? String((body as { error: unknown }).error) : `Request failed (${status})`);
+    // A structured error body (see backend/src/server.ts's setErrorHandler)
+    // carries a human `message` first — "externalOrderId: already entered as
+    // SO-0042", not just the bare code "validation_failed" — falling back to
+    // `.error` only for an older/unstructured body that has no message.
+    super(
+      typeof body === "object" && body && "message" in body
+        ? String((body as { message: unknown }).message)
+        : typeof body === "object" && body && "error" in body
+          ? String((body as { error: unknown }).error)
+          : `Request failed (${status})`,
+    );
     this.status = status;
     this.body = body;
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, idempotencyKey?: string): Promise<T> {
   // Only set Content-Type when there's actually a body — Fastify's JSON
   // parser rejects a declared application/json body that's empty (found by
   // actually calling a bodyless POST route like .../approve against the
@@ -32,6 +42,18 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  // A retried POST/PATCH/PUT (the user's connection drops after the server
+  // already committed, a double-click before a button disables) must not
+  // create a second order/payment/movement — the backend replays the first
+  // attempt's own response for the same key instead (see
+  // backend/src/middleware/idempotency.ts). A caller that needs real
+  // retry-safety across more than one click generates ONE key up front (e.g.
+  // `useRef(crypto.randomUUID())`, made once per form submit, not once per
+  // `api.*` call) and passes it as `idempotencyKey`; a caller that doesn't
+  // still gets a fresh one here so every mutating call carries one.
+  if (["POST", "PATCH", "PUT"].includes(method)) {
+    headers["Idempotency-Key"] = idempotencyKey ?? crypto.randomUUID();
+  }
 
   const res = await fetch(`${API_URL}${path}`, {
     method,
@@ -90,9 +112,9 @@ async function downloadFile(path: string, filename: string): Promise<void> {
 
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
-  post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
-  patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
-  put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
+  post: <T>(path: string, body?: unknown, idempotencyKey?: string) => request<T>("POST", path, body, idempotencyKey),
+  patch: <T>(path: string, body?: unknown, idempotencyKey?: string) => request<T>("PATCH", path, body, idempotencyKey),
+  put: <T>(path: string, body?: unknown, idempotencyKey?: string) => request<T>("PUT", path, body, idempotencyKey),
   delete: <T>(path: string) => request<T>("DELETE", path),
   uploadFile,
   downloadFile,

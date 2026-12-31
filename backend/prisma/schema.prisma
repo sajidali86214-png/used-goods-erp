@@ -100,13 +100,16 @@ model Branch {
   transfers             Transfer[]
   ownerTransactions     OwnerTransaction[]
   periodLocks           PeriodLock[]
+  qcResultLines         QcResultLine[]
+  fleekPayouts          FleekPayout[]
+  fleekPayoutLines      FleekPayoutLine[]
 }
 
 // ---------- Identity & access (Stage 1) ----------
 
 model User {
   id           String    @id @default(uuid())
-  branchId     String @default("00000000-0000-0000-0000-000000000001")
+  branchId     String    @default("00000000-0000-0000-0000-000000000001")
   name         String
   email        String    @unique
   passwordHash String
@@ -208,7 +211,7 @@ model RolePermission {
 
 model ApprovalThreshold {
   id             String  @id @default(uuid())
-  branchId       String @default("00000000-0000-0000-0000-000000000001")
+  branchId       String  @default("00000000-0000-0000-0000-000000000001")
   scope          String // e.g. "refund_pkr", "discount_pct"
   roleId         String
   maxValue       Decimal @db.Decimal(18, 4)
@@ -222,7 +225,7 @@ model ApprovalThreshold {
 
 model AuditEvent {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   actorUserId      String
   action           String
   entityType       String
@@ -242,7 +245,7 @@ model AuditEvent {
 
 model Approval {
   id             String    @id @default(uuid())
-  branchId       String @default("00000000-0000-0000-0000-000000000001")
+  branchId       String    @default("00000000-0000-0000-0000-000000000001")
   entityType     String
   entityId       String
   requestedById  String
@@ -263,8 +266,8 @@ model Approval {
 // ---------- Master / reference data (Stage 1) ----------
 
 model Category {
-  id         String     @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  id         String    @id @default(uuid())
+  branchId   String    @default("00000000-0000-0000-0000-000000000001")
   name       String
   parentId   String?
   archivedAt DateTime?
@@ -280,7 +283,7 @@ model Category {
 
 model Brand {
   id         String    @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String    @default("00000000-0000-0000-0000-000000000001")
   name       String
   archivedAt DateTime?
 
@@ -293,7 +296,7 @@ model Brand {
 
 model Product {
   id               String    @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String    @default("00000000-0000-0000-0000-000000000001")
   skuCode          String
   name             String
   categoryId       String
@@ -327,7 +330,7 @@ model Product {
 
 model ProductPhoto {
   id               String  @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String  @default("00000000-0000-0000-0000-000000000001")
   productId        String
   mediaAssetId     String
   isRepresentative Boolean @default(true)
@@ -342,7 +345,7 @@ model ProductPhoto {
 
 model Grade {
   id         String    @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String    @default("00000000-0000-0000-0000-000000000001")
   code       String // A | B | C | UNGRADED | ...
   label      String
   definition String?
@@ -366,7 +369,7 @@ model Grade {
 
 model Bin {
   id         String    @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String    @default("00000000-0000-0000-0000-000000000001")
   code       String
   label      String
   archivedAt DateTime?
@@ -393,10 +396,13 @@ model Currency {
 
 model SalesChannel {
   id                   String    @id @default(uuid())
-  branchId             String @default("00000000-0000-0000-0000-000000000001")
+  branchId             String    @default("00000000-0000-0000-0000-000000000001")
   code                 String // fleek | local_market | friend | online | instagram
   label                String
   defaultCommissionPct Decimal?  @db.Decimal(6, 3)
+  flowType             String    @default("simple") // simple | fleek — see docs/06-fleek-order-flow.md
+  defaultCurrencyId    String? // plain reference to Currency.id (see file header); GBP for the fleek channel
+  refundWindowDays     Int       @default(30) // days after delivery before a fleek order auto-closes
   archivedAt           DateTime?
 
   branch Branch @relation(fields: [branchId], references: [id])
@@ -407,7 +413,7 @@ model SalesChannel {
 
 model PaymentMethodAccount {
   id         String    @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String    @default("00000000-0000-0000-0000-000000000001")
   label      String
   currencyId String
   kind       String // cash | bank | mobile_wallet
@@ -437,7 +443,7 @@ model ReasonCode {
 
 model Supplier {
   id                String   @id @default(uuid())
-  branchId          String @default("00000000-0000-0000-0000-000000000001")
+  branchId          String   @default("00000000-0000-0000-0000-000000000001")
   name              String
   contactPerson     String?
   phone             String?
@@ -468,7 +474,7 @@ model Supplier {
 
 model PurchaseOrder {
   id                  String    @id @default(uuid())
-  branchId            String @default("00000000-0000-0000-0000-000000000001")
+  branchId            String    @default("00000000-0000-0000-0000-000000000001")
   poNumber            String
   supplierId          String
   status              String    @default("draft") // draft | approved | cancelled | closed
@@ -491,7 +497,7 @@ model PurchaseOrder {
 
 model PurchaseOrderLine {
   id              String   @id @default(uuid())
-  branchId        String @default("00000000-0000-0000-0000-000000000001")
+  branchId        String   @default("00000000-0000-0000-0000-000000000001")
   poId            String
   productId       String
   gradeId         String? // intended grade mix ordered (e.g. AB, C) — informational until received
@@ -511,7 +517,7 @@ model PurchaseOrderLine {
 
 model SupplierAdvance {
   id                     String   @id @default(uuid())
-  branchId               String @default("00000000-0000-0000-0000-000000000001")
+  branchId               String   @default("00000000-0000-0000-0000-000000000001")
   supplierId             String
   poId                   String?
   currencyId             String
@@ -529,16 +535,16 @@ model SupplierAdvance {
 }
 
 model SupplierInvoice {
-  id             String   @id @default(uuid())
-  branchId       String @default("00000000-0000-0000-0000-000000000001")
-  supplierId     String
-  poId           String?
-  currencyId     String
-  amount         Decimal  @db.Decimal(18, 4)
-  invoiceDate    DateTime
-  dueDate        DateTime?
-  matchedAdvance Decimal  @default(0) @db.Decimal(18, 4)
-  status         String   @default("open") // open | partially_matched | matched — advance-match progress only
+  id               String    @id @default(uuid())
+  branchId         String    @default("00000000-0000-0000-0000-000000000001")
+  supplierId       String
+  poId             String?
+  currencyId       String
+  amount           Decimal   @db.Decimal(18, 4)
+  invoiceDate      DateTime
+  dueDate          DateTime?
+  matchedAdvance   Decimal   @default(0) @db.Decimal(18, 4)
+  status           String    @default("open") // open | partially_matched | matched — advance-match progress only
   // Separate lifecycle dimension from `status` above: whether the invoice
   // itself has been approved (posting Dr GRNI / Cr Accounts Payable), not
   // whether it's been matched against a prepaid advance.
@@ -548,12 +554,12 @@ model SupplierInvoice {
   // Set at creation if the three-way match (this invoice vs the GRN lines vs
   // the PO lines they were received against) found a quantity/price mismatch.
   // Never blocks creation — spec section 4: "hold exceptions for approval".
-  hasVariance Boolean @default(false)
-  isDisputed  Boolean @default(false)
+  hasVariance      Boolean   @default(false)
+  isDisputed       Boolean   @default(false)
 
-  branch   Branch                 @relation(fields: [branchId], references: [id])
-  supplier Supplier               @relation(fields: [supplierId], references: [id])
-  po       PurchaseOrder?         @relation(fields: [poId], references: [id])
+  branch   Branch                @relation(fields: [branchId], references: [id])
+  supplier Supplier              @relation(fields: [supplierId], references: [id])
+  po       PurchaseOrder?        @relation(fields: [poId], references: [id])
   payments SupplierPayment[]
   lines    SupplierInvoiceLine[]
 
@@ -564,13 +570,13 @@ model SupplierInvoice {
 // makes the match a real three-way match (PO vs GRN vs invoice), not just an
 // invoice-total-vs-PO-total comparison.
 model SupplierInvoiceLine {
-  id            String   @id @default(uuid())
-  branchId      String   @default("00000000-0000-0000-0000-000000000001")
+  id            String  @id @default(uuid())
+  branchId      String  @default("00000000-0000-0000-0000-000000000001")
   invoiceId     String
   grnLineId     String
-  quantity      Decimal  @db.Decimal(18, 4)
-  unitPrice     Decimal  @db.Decimal(18, 4)
-  amount        Decimal  @db.Decimal(18, 4)
+  quantity      Decimal @db.Decimal(18, 4)
+  unitPrice     Decimal @db.Decimal(18, 4)
+  amount        Decimal @db.Decimal(18, 4)
   varianceNotes String?
 
   branch  Branch          @relation(fields: [branchId], references: [id])
@@ -582,7 +588,7 @@ model SupplierInvoiceLine {
 
 model SupplierPayment {
   id                     String   @id @default(uuid())
-  branchId               String @default("00000000-0000-0000-0000-000000000001")
+  branchId               String   @default("00000000-0000-0000-0000-000000000001")
   supplierId             String
   invoiceId              String?
   amount                 Decimal  @db.Decimal(18, 4)
@@ -605,7 +611,7 @@ model SupplierPayment {
 // so it shows up in the same unapplied-advance balance a real advance does.
 model SupplierCredit {
   id                 String   @id @default(uuid())
-  branchId           String @default("00000000-0000-0000-0000-000000000001")
+  branchId           String   @default("00000000-0000-0000-0000-000000000001")
   supplierId         String
   poId               String?
   currencyId         String
@@ -624,7 +630,7 @@ model SupplierCredit {
 
 model GRN {
   id                String   @id @default(uuid())
-  branchId          String @default("00000000-0000-0000-0000-000000000001")
+  branchId          String   @default("00000000-0000-0000-0000-000000000001")
   grnNumber         String
   supplierId        String
   receiptDate       DateTime
@@ -644,7 +650,7 @@ model GRN {
 
 model GRNLine {
   id              String  @id @default(uuid())
-  branchId        String @default("00000000-0000-0000-0000-000000000001")
+  branchId        String  @default("00000000-0000-0000-0000-000000000001")
   grnId           String
   poLineId        String?
   productId       String
@@ -666,7 +672,7 @@ model GRNLine {
 
 model Lot {
   id                 String   @id @default(uuid())
-  branchId           String @default("00000000-0000-0000-0000-000000000001")
+  branchId           String   @default("00000000-0000-0000-0000-000000000001")
   lotCode            String
   grnId              String?
   grnLineId          String?
@@ -692,7 +698,7 @@ model Lot {
 
 model LandedCostAllocation {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   lotId            String
   costType         String // freight | handling | other
   amount           Decimal  @db.Decimal(18, 4)
@@ -712,7 +718,7 @@ model LandedCostAllocation {
 // cost layers at the SAME unitCost (quantity + value conservation).
 model CostLayer {
   id                String   @id @default(uuid())
-  branchId          String @default("00000000-0000-0000-0000-000000000001")
+  branchId          String   @default("00000000-0000-0000-0000-000000000001")
   lotId             String
   gradeId           String
   binId             String
@@ -742,7 +748,7 @@ model CostLayer {
 
 model StockMovement {
   id                  String   @id @default(uuid())
-  branchId            String @default("00000000-0000-0000-0000-000000000001")
+  branchId            String   @default("00000000-0000-0000-0000-000000000001")
   type                String // receive_to_inspection | grading_transfer | bin_transfer | reserve | release | pick | dispatch | return_receipt | return_to_bulk | write_off | count_adjustment | supplier_return_dispatch
   productId           String
   gradeId             String
@@ -767,12 +773,12 @@ model StockMovement {
 // directly except by the movement-posting service inside the same transaction.
 model StockState {
   id          String  @id @default(uuid())
-  branchId    String @default("00000000-0000-0000-0000-000000000001")
+  branchId    String  @default("00000000-0000-0000-0000-000000000001")
   productId   String
   gradeId     String
   binId       String
   costLayerId String
-  state       String // inspection | saleable | picking | packed | dispatched | return_inspection | repair | damaged | supplier_return_dispatched
+  state       String // inspection | saleable | picking | packed | dispatched | return_inspection | repair | damaged | supplier_return_dispatched | returning_from_fleek
   onHandQty   Decimal @default(0) @db.Decimal(18, 4)
   reservedQty Decimal @default(0) @db.Decimal(18, 4)
   version     Int     @default(0) // optimistic lock for concurrent reservation/dispatch
@@ -795,7 +801,7 @@ model StockState {
 
 model IndividualItem {
   id                    String   @id @default(uuid())
-  branchId              String @default("00000000-0000-0000-0000-000000000001")
+  branchId              String   @default("00000000-0000-0000-0000-000000000001")
   productId             String
   sourceCostLayerId     String
   gradeId               String
@@ -815,7 +821,7 @@ model IndividualItem {
 
 model StockCount {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   countDate        DateTime
   binId            String?
   status           String   @default("draft") // draft | submitted | approved
@@ -830,7 +836,7 @@ model StockCount {
 
 model StockCountLine {
   id           String  @id @default(uuid())
-  branchId     String @default("00000000-0000-0000-0000-000000000001")
+  branchId     String  @default("00000000-0000-0000-0000-000000000001")
   stockCountId String
   productId    String
   gradeId      String
@@ -849,7 +855,7 @@ model StockCountLine {
 
 model MediaAsset {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   kind             String // product | lot | order | individual_item | attachment
   storageKey       String
   mimeType         String
@@ -870,7 +876,7 @@ model MediaAsset {
 
 model ImportJob {
   id            String   @id @default(uuid())
-  branchId      String @default("00000000-0000-0000-0000-000000000001")
+  branchId      String   @default("00000000-0000-0000-0000-000000000001")
   kind          String // products | suppliers | opening_stock
   fileRef       String
   status        String   @default("pending") // pending | validated | committed | failed
@@ -888,7 +894,7 @@ model ImportJob {
 
 model ExchangeRateSnapshot {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   fromCurrencyId   String
   toCurrencyId     String // PKR by convention
   rate             Decimal  @db.Decimal(18, 6)
@@ -911,7 +917,7 @@ model ExchangeRateSnapshot {
 
 model Customer {
   id        String   @id @default(uuid())
-  branchId  String @default("00000000-0000-0000-0000-000000000001")
+  branchId  String   @default("00000000-0000-0000-0000-000000000001")
   name      String
   contact   String? // phone or email
   address   String?
@@ -929,13 +935,13 @@ model Customer {
 }
 
 model SalesOrder {
-  id                    String   @id @default(uuid())
-  branchId              String @default("00000000-0000-0000-0000-000000000001")
-  orderNumber           String
-  channelId             String // SalesChannel.id, plain reference (see file header)
-  externalOrderId       String?
-  customerId            String
-  currencyId            String
+  id                     String    @id @default(uuid())
+  branchId               String    @default("00000000-0000-0000-0000-000000000001")
+  orderNumber            String
+  channelId              String // SalesChannel.id, plain reference (see file header)
+  externalOrderId        String?
+  customerId             String
+  currencyId             String
   // ExchangeRateSnapshot.id, plain reference (see file header) — the
   // indicative rate locked for this order at creation time, used to convert
   // its (possibly non-PKR) line totals into PKR for the ledger, payment
@@ -945,22 +951,38 @@ model SalesOrder {
   // rather than silently treated as already-PKR, and need a rate set via
   // PATCH /sales/orders/:id/exchange-rate before they can post or count.
   exchangeRateSnapshotId String?
-  status                String   @default("draft") // draft | confirmed | partially_cancelled | cancelled | closed
-  paymentStatus         String   @default("unpaid") // unpaid | partially_paid | paid
-  fulfilmentStatus      String   @default("unfulfilled") // unfulfilled | picking | packed | partially_dispatched | dispatched | partially_delivered | delivered | returned | cancelled
-  qcStatus              String   @default("pending") // pending | approved | rejected — manual quality-check gate before an order ships
-  returnStatus          String   @default("none") // none | requested | authorized | partially_received | received | inspected | resolved
-  refundStatus          String   @default("none") // none | pending | partially_refunded | refunded
-  salespersonUserId     String?
-  notes                 String?
-  shippingPerUnit       Decimal? @db.Decimal(18, 4) // per-piece shipping cost; total = shippingPerUnit * sum(line quantities)
-  commissionType        String? // percentage | fixed
-  commissionValue       Decimal? @db.Decimal(18, 4) // meaning depends on commissionType: a % or an absolute amount
-  paymentReceivedAmount Decimal? @db.Decimal(18, 4) // manual entry from the quick "mark payment received" popup — no ledger/account impact
-  returnedQuantity      Decimal? @db.Decimal(18, 4) // manual entry from the quick "mark returned" popup — pieces returned, not stock-movement-backed
-  refundAmount          Decimal? @db.Decimal(18, 4) // manual entry from the quick "mark returned" popup
-  cancellationAmount    Decimal? @db.Decimal(18, 4) // manual entry from the quick "mark cancelled" popup
-  createdAt             DateTime @default(now())
+  status                 String    @default("draft") // draft | confirmed | partially_cancelled | cancelled | closed
+  paymentStatus          String    @default("unpaid") // unpaid | partially_paid | paid
+  fulfilmentStatus       String    @default("unfulfilled") // unfulfilled | picking | packed | partially_dispatched | dispatched | partially_delivered | delivered | returned | cancelled
+  qcStatus               String    @default("pending") // pending | approved | rejected — manual quality-check gate before an order ships
+  returnStatus           String    @default("none") // none | requested | authorized | partially_received | received | inspected | resolved
+  refundStatus           String    @default("none") // none | pending | partially_refunded | refunded
+  // ---- Fleek flow (docs/06-fleek-order-flow.md) ----
+  // The six status fields above are kept for history on pre-existing orders
+  // but the fleek flow (fleekFlowService.ts) never writes to them — `stage`
+  // is its single source of truth instead.
+  stage                  String    @default("accepted") // accepted | dispatched | awaiting_payout | in_transit | delivered | closed | cancelled
+  bundleType             String? // custom | direct — required when the channel is fleek
+  originalOrderValue     Decimal?  @db.Decimal(18, 4) // sum of line values after discount, without shipping, locked at acceptance
+  commissionPct          Decimal?  @db.Decimal(6, 3) // locked at acceptance — never recalculated when quantities change later
+  commissionAmountLocked Decimal?  @db.Decimal(18, 4) // commissionPct * originalOrderValue, worked out once at acceptance
+  estimatedShipping      Decimal?  @db.Decimal(18, 4) // custom bundle only; superseded by actualShipping once the payout arrives
+  actualShipping         Decimal?  @db.Decimal(18, 4) // set from the payout (C5)
+  qcResult               String? // all_approved | partly_approved | rejected
+  qcAt                   DateTime?
+  deliveredAt            DateTime?
+  closedAt               DateTime?
+  legacy                 Boolean   @default(false) // set by the Part D backfill script — a pre-fleek-flow order whose stage was inferred from old fields, not real stage transitions
+  salespersonUserId      String?
+  notes                  String?
+  shippingPerUnit        Decimal?  @db.Decimal(18, 4) // per-piece shipping cost; total = shippingPerUnit * sum(line quantities)
+  commissionType         String? // percentage | fixed
+  commissionValue        Decimal?  @db.Decimal(18, 4) // meaning depends on commissionType: a % or an absolute amount
+  paymentReceivedAmount  Decimal?  @db.Decimal(18, 4) // manual entry from the quick "mark payment received" popup — no ledger/account impact
+  returnedQuantity       Decimal?  @db.Decimal(18, 4) // manual entry from the quick "mark returned" popup — pieces returned, not stock-movement-backed
+  refundAmount           Decimal?  @db.Decimal(18, 4) // manual entry from the quick "mark returned" popup
+  cancellationAmount     Decimal?  @db.Decimal(18, 4) // manual entry from the quick "mark cancelled" popup
+  createdAt              DateTime  @default(now())
 
   branch             Branch              @relation(fields: [branchId], references: [id])
   customer           Customer            @relation(fields: [customerId], references: [id])
@@ -969,6 +991,8 @@ model SalesOrder {
   returnRequests     ReturnRequest[]
   refunds            Refund[]
   paymentAllocations PaymentAllocation[]
+  qcResultLines      QcResultLine[]
+  fleekPayoutLines   FleekPayoutLine[]
 
   @@unique([branchId, orderNumber])
   @@index([branchId, channelId, externalOrderId]) // duplicate-order detection (screenshot flow, Stage 3)
@@ -976,7 +1000,7 @@ model SalesOrder {
 
 model SalesOrderLine {
   id                   String   @id @default(uuid())
-  branchId             String @default("00000000-0000-0000-0000-000000000001")
+  branchId             String   @default("00000000-0000-0000-0000-000000000001")
   orderId              String
   productId            String
   gradeRequirementType String   @default("none") // none | allowed_set | exact_composition
@@ -992,25 +1016,48 @@ model SalesOrderLine {
   taxesFees            Decimal? @db.Decimal(18, 4)
   createdAt            DateTime @default(now())
 
-  branch           Branch            @relation(fields: [branchId], references: [id])
-  order            SalesOrder        @relation(fields: [orderId], references: [id])
-  product          Product           @relation(fields: [productId], references: [id])
-  bundleAllocation BundleAllocation?
-  reservations     Reservation[]
-  pickAllocations  PickAllocation[]
-  shipmentLines    ShipmentLine[]
-  returnLines      ReturnLine[]
+  branch             Branch              @relation(fields: [branchId], references: [id])
+  order              SalesOrder          @relation(fields: [orderId], references: [id])
+  product            Product             @relation(fields: [productId], references: [id])
+  bundleAllocation   BundleAllocation?
+  reservations       Reservation[]
+  pickAllocations    PickAllocation[]
+  shipmentLines      ShipmentLine[]
+  returnLines        ReturnLine[]
   returnRequestLines ReturnRequestLine[]
-  cancellations    Cancellation[]
+  cancellations      Cancellation[]
+  qcResultLines      QcResultLine[]
 
   @@index([branchId, bundleGroupId])
+}
+
+// One row per order line per QC event (docs/06-fleek-order-flow.md Part C3) —
+// how many of what was dispatched on this line the customer kept vs. Fleek
+// sent back. dispatchedQty is a snapshot (not re-derived later) so a QC
+// result stays meaningful even if the line itself changes afterward.
+model QcResultLine {
+  id              String   @id @default(uuid())
+  branchId        String   @default("00000000-0000-0000-0000-000000000001")
+  orderId         String
+  orderLineId     String
+  dispatchedQty   Decimal  @db.Decimal(18, 4)
+  keptQty         Decimal  @db.Decimal(18, 4)
+  rejectedQty     Decimal  @db.Decimal(18, 4)
+  receivedBackQty Decimal  @default(0) @db.Decimal(18, 4) // how much of rejectedQty has been graded back to saleable so far (Part C4) — "X of Y returned pieces received"
+  createdAt       DateTime @default(now())
+
+  branch    Branch         @relation(fields: [branchId], references: [id])
+  order     SalesOrder     @relation(fields: [orderId], references: [id])
+  orderLine SalesOrderLine @relation(fields: [orderLineId], references: [id])
+
+  @@index([branchId])
 }
 
 // Derived per-line revenue when an order line is part of a bundle total price
 // (spec section 7.1 — allocations must sum exactly to the bundle total).
 model BundleAllocation {
   id                 String   @id @default(uuid())
-  branchId           String @default("00000000-0000-0000-0000-000000000001")
+  branchId           String   @default("00000000-0000-0000-0000-000000000001")
   orderLineId        String   @unique
   derivedUnitRevenue Decimal  @db.Decimal(18, 4)
   method             String   @default("proportional_piece_count") // proportional_piece_count | explicit
@@ -1029,7 +1076,7 @@ model BundleAllocation {
 // reserve the same physical pieces (acceptance test #7).
 model Reservation {
   id          String    @id @default(uuid())
-  branchId    String @default("00000000-0000-0000-0000-000000000001")
+  branchId    String    @default("00000000-0000-0000-0000-000000000001")
   orderLineId String
   costLayerId String
   gradeId     String
@@ -1050,7 +1097,7 @@ model Reservation {
 
 model PickAllocation {
   id           String   @id @default(uuid())
-  branchId     String @default("00000000-0000-0000-0000-000000000001")
+  branchId     String   @default("00000000-0000-0000-0000-000000000001")
   orderLineId  String
   costLayerId  String
   gradeId      String
@@ -1072,7 +1119,7 @@ model PickAllocation {
 
 model Shipment {
   id           String    @id @default(uuid())
-  branchId     String @default("00000000-0000-0000-0000-000000000001")
+  branchId     String    @default("00000000-0000-0000-0000-000000000001")
   orderId      String
   courier      String?
   trackingRef  String?
@@ -1091,7 +1138,7 @@ model Shipment {
 
 model ShipmentLine {
   id               String  @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String  @default("00000000-0000-0000-0000-000000000001")
   shipmentId       String
   orderLineId      String
   pickAllocationId String?
@@ -1107,17 +1154,17 @@ model ShipmentLine {
 
 model ReturnRequest {
   id                String   @id @default(uuid())
-  branchId          String @default("00000000-0000-0000-0000-000000000001")
+  branchId          String   @default("00000000-0000-0000-0000-000000000001")
   orderId           String
   status            String   @default("requested") // requested | authorized | partially_received | received | inspected | resolved
   requestedByUserId String
   createdAt         DateTime @default(now())
 
-  branch  Branch             @relation(fields: [branchId], references: [id])
-  order   SalesOrder         @relation(fields: [orderId], references: [id])
-  lines   ReturnLine[]
+  branch       Branch              @relation(fields: [branchId], references: [id])
+  order        SalesOrder          @relation(fields: [orderId], references: [id])
+  lines        ReturnLine[]
   requestLines ReturnRequestLine[]
-  refunds Refund[]
+  refunds      Refund[]
 
   @@index([branchId])
 }
@@ -1128,14 +1175,14 @@ model ReturnRequest {
 // still pending" can be tracked; a ReturnLine fulfils one of these over one
 // or more partial receipts via its optional returnRequestLineId.
 model ReturnRequestLine {
-  id              String   @id @default(uuid())
-  branchId        String @default("00000000-0000-0000-0000-000000000001")
-  returnRequestId String
-  orderLineId     String
-  requestedQuantity Decimal @db.Decimal(18, 4)
-  reason          String
-  notes           String?
-  createdAt       DateTime @default(now())
+  id                String   @id @default(uuid())
+  branchId          String   @default("00000000-0000-0000-0000-000000000001")
+  returnRequestId   String
+  orderLineId       String
+  requestedQuantity Decimal  @db.Decimal(18, 4)
+  reason            String
+  notes             String?
+  createdAt         DateTime @default(now())
 
   branch        Branch         @relation(fields: [branchId], references: [id])
   returnRequest ReturnRequest  @relation(fields: [returnRequestId], references: [id])
@@ -1147,7 +1194,7 @@ model ReturnRequestLine {
 
 model ReturnLine {
   id                     String   @id @default(uuid())
-  branchId               String @default("00000000-0000-0000-0000-000000000001")
+  branchId               String   @default("00000000-0000-0000-0000-000000000001")
   returnRequestId        String
   returnRequestLineId    String? // which customer claim (ReturnRequestLine) this physical receipt fulfils — optional since a receipt can also be recorded with no prior claim
   orderLineId            String
@@ -1175,7 +1222,7 @@ model ReturnLine {
 
 model Refund {
   id                     String    @id @default(uuid())
-  branchId               String @default("00000000-0000-0000-0000-000000000001")
+  branchId               String    @default("00000000-0000-0000-0000-000000000001")
   returnRequestId        String?
   orderId                String
   amount                 Decimal   @db.Decimal(18, 4)
@@ -1183,10 +1230,47 @@ model Refund {
   status                 String    @default("pending") // pending | partially_refunded | refunded
   paidAt                 DateTime?
   paymentMethodAccountId String?
+  settledBy              String    @default("bank") // bank | fleek_deduction — when fleek_deduction, paymentMethodAccountId stays empty and the refund clears via a refund_deduction line on a FleekPayout
 
   branch        Branch         @relation(fields: [branchId], references: [id])
   returnRequest ReturnRequest? @relation(fields: [returnRequestId], references: [id])
   order         SalesOrder     @relation(fields: [orderId], references: [id])
+
+  @@index([branchId])
+}
+
+// A single GBP remittance from Fleek, covering one or more settled orders
+// plus deductions (docs/06-fleek-order-flow.md Part C5). Its lines must sum
+// to amountGbp — enforced in recordFleekPayout, not a DB constraint (it's a
+// cross-row sum, not a per-row invariant).
+model FleekPayout {
+  id                     String   @id @default(uuid())
+  branchId               String   @default("00000000-0000-0000-0000-000000000001")
+  payoutDate             DateTime
+  amountGbp              Decimal  @db.Decimal(18, 4)
+  receivingAccountId     String // plain reference to Account.id (see file header) — the GBP account it landed in
+  exchangeRateSnapshotId String // plain reference to ExchangeRateSnapshot.id (see file header) — the rate on the payout date
+  reference              String?
+  notes                  String?
+  createdAt              DateTime @default(now())
+
+  branch Branch            @relation(fields: [branchId], references: [id])
+  lines  FleekPayoutLine[]
+
+  @@index([branchId])
+}
+
+model FleekPayoutLine {
+  id        String  @id @default(uuid())
+  branchId  String  @default("00000000-0000-0000-0000-000000000001")
+  payoutId  String
+  orderId   String?
+  type      String // order_settlement | shipping | refund_deduction | cancellation_fee | other_deduction
+  amountGbp Decimal @db.Decimal(18, 4) // signed: plus is money to us, minus is a deduction
+
+  branch Branch      @relation(fields: [branchId], references: [id])
+  payout FleekPayout @relation(fields: [payoutId], references: [id])
+  order  SalesOrder? @relation(fields: [orderId], references: [id])
 
   @@index([branchId])
 }
@@ -1200,7 +1284,7 @@ model Refund {
 // indicative/locked receipt rate (spec section 9).
 model PaymentReceipt {
   id                     String   @id @default(uuid())
-  branchId               String @default("00000000-0000-0000-0000-000000000001")
+  branchId               String   @default("00000000-0000-0000-0000-000000000001")
   customerId             String?
   currencyId             String
   amount                 Decimal  @db.Decimal(18, 4)
@@ -1220,7 +1304,7 @@ model PaymentReceipt {
 
 model PaymentAllocation {
   id               String  @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String  @default("00000000-0000-0000-0000-000000000001")
   paymentReceiptId String
   orderId          String
   amount           Decimal @db.Decimal(18, 4)
@@ -1237,7 +1321,7 @@ model PaymentAllocation {
 // equals the eventual conversion rate (spec section 9).
 model CurrencyConversion {
   id            String   @id @default(uuid())
-  branchId      String @default("00000000-0000-0000-0000-000000000001")
+  branchId      String   @default("00000000-0000-0000-0000-000000000001")
   fromAccountId String
   toAccountId   String
   fromAmount    Decimal  @db.Decimal(18, 4)
@@ -1255,7 +1339,7 @@ model CurrencyConversion {
 
 model Cancellation {
   id               String   @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String   @default("00000000-0000-0000-0000-000000000001")
   orderLineId      String
   qty              Decimal  @db.Decimal(18, 4)
   reason           String
@@ -1275,7 +1359,7 @@ model Cancellation {
 
 model Account {
   id         String  @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String  @default("00000000-0000-0000-0000-000000000001")
   code       String? // stable key for seeded control accounts (e.g. "ACCOUNTS_RECEIVABLE"); null for ordinary bank/cash accounts
   label      String
   currencyId String
@@ -1304,7 +1388,7 @@ model Account {
 // account, never stored as an editable field (spec section 11).
 model LedgerEntry {
   id                  String   @id @default(uuid())
-  branchId            String @default("00000000-0000-0000-0000-000000000001")
+  branchId            String   @default("00000000-0000-0000-0000-000000000001")
   accountId           String
   direction           String // debit | credit
   amount              Decimal  @db.Decimal(18, 4)
@@ -1313,6 +1397,14 @@ model LedgerEntry {
   relatedDocumentId   String
   postedAt            DateTime @default(now())
   reversalOfId        String?
+  // Memo only — amount/currencyId above stay PKR and are what the ledger
+  // actually balances on (assertPkr still applies to them). These three let
+  // a non-PKR posting (a Fleek GBP entry) keep its original-currency figure
+  // next to the PKR amount for reports, without the ledger itself ever
+  // holding a foreign-currency balance.
+  foreignAmount       Decimal? @db.Decimal(18, 4)
+  foreignCurrencyId   String? // plain reference to Currency.id (see file header)
+  exchangeRate        Decimal? @db.Decimal(18, 6)
 
   branch  Branch  @relation(fields: [branchId], references: [id])
   account Account @relation(fields: [accountId], references: [id])
@@ -1322,7 +1414,7 @@ model LedgerEntry {
 
 model Expense {
   id                  String   @id @default(uuid())
-  branchId            String @default("00000000-0000-0000-0000-000000000001")
+  branchId            String   @default("00000000-0000-0000-0000-000000000001")
   date                DateTime
   payeeType           String // supplier | other
   payeeId             String?
@@ -1347,7 +1439,7 @@ model Expense {
 // Explicitly excluded from revenue/expense reports (spec section 11).
 model Transfer {
   id            String   @id @default(uuid())
-  branchId      String @default("00000000-0000-0000-0000-000000000001")
+  branchId      String   @default("00000000-0000-0000-0000-000000000001")
   fromAccountId String
   toAccountId   String
   amount        Decimal  @db.Decimal(18, 4)
@@ -1364,7 +1456,7 @@ model Transfer {
 // Owner contributions/withdrawals — excluded from trading P&L (spec section 11).
 model OwnerTransaction {
   id         String   @id @default(uuid())
-  branchId   String @default("00000000-0000-0000-0000-000000000001")
+  branchId   String   @default("00000000-0000-0000-0000-000000000001")
   accountId  String
   amount     Decimal  @db.Decimal(18, 4)
   type       String // contribution | withdrawal
@@ -1378,7 +1470,7 @@ model OwnerTransaction {
 
 model PeriodLock {
   id               String    @id @default(uuid())
-  branchId         String @default("00000000-0000-0000-0000-000000000001")
+  branchId         String    @default("00000000-0000-0000-0000-000000000001")
   periodStart      DateTime
   periodEnd        DateTime
   lockedByUserId   String
@@ -1403,9 +1495,10 @@ model IdempotencyKey {
   key          String
   method       String
   path         String
+  userId       String
   statusCode   Int
   responseBody String
   createdAt    DateTime @default(now())
 
-  @@unique([key, method, path])
+  @@unique([key, method, path, userId])
 }

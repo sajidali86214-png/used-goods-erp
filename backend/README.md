@@ -19,12 +19,17 @@ npm run dev              # starts the API on http://localhost:3000
 
 ## Tests
 
-Tests run against a real Postgres database via `DATABASE_URL` (no mocking of
-the database — the grading-conservation and no-negative-stock rules are only
-meaningful against a real transactional DB). Point `.env` at a disposable
-test database before running:
+Tests run against a real Postgres database (no mocking of the database —
+the grading-conservation and no-negative-stock rules are only meaningful
+against a real transactional DB), but **never** against `DATABASE_URL` — a
+separate `TEST_DATABASE_URL` is required, and the suite refuses to start if
+it's unset or equal to `DATABASE_URL` (`tests/env-guard.ts`). Create it once
+and point `.env` at it (see `.env.example`):
 
 ```powershell
+createdb erp_test   # or any disposable Postgres database
+$env:DATABASE_URL = $env:TEST_DATABASE_URL   # PowerShell; see .env.example for the value
+npx prisma migrate deploy
 npm test
 ```
 

@@ -104,7 +104,7 @@ describe("branch isolation (HTTP, real logins)", () => {
         lines: [{ productId: product.id, orderedQty: 1, unitPrice: 100 }],
       },
     });
-    expect(res.statusCode).toBe(500); // findUniqueOrThrow rejects — not a clean 4xx yet, but it does NOT silently create
+    expect(res.statusCode).toBe(404); // findUniqueOrThrow rejects; the global error handler (Part A1) now turns that into a real 404 instead of a bare 500 — it does NOT silently create
     const posReferencingB = await rawPrisma.purchaseOrder.findMany({ where: { supplierId: supplierB.id, branchId: TEST_MAIN_BRANCH_ID } });
     expect(posReferencingB).toHaveLength(0);
   });

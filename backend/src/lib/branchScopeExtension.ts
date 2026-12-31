@@ -65,6 +65,9 @@ export const BRANCH_SCOPED_MODELS = new Set([
   "Transfer",
   "OwnerTransaction",
   "PeriodLock",
+  "QcResultLine",
+  "FleekPayout",
+  "FleekPayoutLine",
 ]);
 
 /** Prisma client property name (e.g. "gRN") -> canonical schema model name (e.g. "GRN"). */

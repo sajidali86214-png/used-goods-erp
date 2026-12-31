@@ -3,6 +3,8 @@ import { mkdir } from "node:fs/promises";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
+import { Prisma } from "@prisma/client";
+import { ZodError } from "zod";
 import { authPlugin } from "./middleware/auth.js";
 import { idempotencyPlugin } from "./middleware/idempotency.js";
 import { authRoutes } from "./modules/auth/authRoutes.js";
@@ -22,6 +24,38 @@ import { isRemoteStorage, registerLocalFileRoute } from "./modules/media/storage
 
 export async function buildServer() {
   const app = Fastify({ logger: true });
+
+  // A route that doesn't catch its own errors (most `schema.parse(...)`
+  // calls, most service-layer `throw new Error(...)`) used to fall through
+  // to Fastify's default handler, which returns a bare 500 "Internal Server
+  // Error" regardless of the real cause — a validation mistake and a schema
+  // bug looked identical to the user. This gives each of the three cases
+  // Fastify/Zod/Prisma can actually distinguish its own status code, and
+  // only logs (never leaks) anything genuinely unexpected.
+  app.setErrorHandler((err, request, reply) => {
+    if (err instanceof ZodError) {
+      const issue = err.issues[0];
+      const field = issue?.path.join(".") || "request";
+      return reply.code(400).send({
+        error: "validation_failed",
+        message: `${field}: ${issue?.message ?? "invalid"}`,
+        issues: err.issues,
+      });
+    }
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
+      return reply.code(404).send({ error: "not_found" });
+    }
+    // A plain `new Error("...")` thrown directly from a service function is
+    // this codebase's convention for a business-rule rejection (insufficient
+    // stock, an order that can't be edited, a duplicate posting, ...) — never
+    // a subclass (ZodError, Prisma's own error classes, TypeError, ...), so
+    // this check doesn't also swallow a genuine bug into a 422.
+    if (err instanceof Error && err.constructor === Error) {
+      return reply.code(422).send({ error: "business_rule", message: err.message });
+    }
+    request.log.error(err);
+    return reply.code(500).send({ error: "internal_error" });
+  });
 
   await app.register(cors, {
     origin: env.CORS_ORIGINS.split(",").map((o) => o.trim()),

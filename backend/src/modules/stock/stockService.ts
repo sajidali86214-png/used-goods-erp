@@ -137,6 +137,7 @@ interface GradeTransferInput {
   sourceCostLayerId: string;
   splits: GradeSplit[];
   actorUserId: string;
+  sourceState?: string; // defaults to "inspection" — the state the source quantity is being decremented from
   destinationState?: string; // defaults to "saleable"
 }
 
@@ -156,10 +157,29 @@ export async function gradeTransfer(input: GradeTransferInput) {
     const splitQuantities = input.splits.map((s) => new Decimal(s.quantity));
     const totalSplit = sumDecimal(splitQuantities);
 
+    // Conserve against the SOURCE STATE's own on-hand quantity, not the cost
+    // layer's overall quantityRemaining — the two only coincide for a
+    // freshly-received lot, where "inspection" (the default sourceState) is
+    // the layer's only state. A "returning_from_fleek" source can share its
+    // cost layer with untouched "saleable" stock from the same lot, so
+    // conserving against the whole layer would wrongly block (or wrongly
+    // allow) a partial transfer of just the returning portion.
+    const sourceState = input.sourceState ?? "inspection";
+    const sourceStateRow = await tx.stockState.findUniqueOrThrow({
+      where: {
+        productId_gradeId_binId_costLayerId_state: {
+          productId,
+          gradeId: source.gradeId,
+          binId: source.binId,
+          costLayerId: source.id,
+          state: sourceState,
+        },
+      },
+    });
     assertEqual(
       totalSplit,
-      source.quantityRemaining,
-      "Grading transfer must conserve the full remaining quantity",
+      sourceStateRow.onHandQty,
+      `Grading transfer must conserve the full "${sourceState}" on-hand quantity`,
     );
 
     const remainingAfter = source.quantityRemaining.minus(totalSplit);
@@ -189,7 +209,7 @@ export async function gradeTransfer(input: GradeTransferInput) {
       gradeId: source.gradeId,
       binId: source.binId,
       costLayerId: source.id,
-      state: "inspection",
+      state: sourceState,
       onHandDelta: totalSplit.negated(),
     });
 
@@ -239,6 +259,68 @@ export async function gradeTransfer(input: GradeTransferInput) {
     }
 
     return { source: { id: source.id, quantityRemaining: remainingAfter }, created };
+  });
+}
+
+interface ReceiveDispatchedStockBackInput {
+  costLayerId: string;
+  quantity: Decimal | number;
+  destinationState: string;
+  actorUserId: string;
+  relatedDocumentType: string;
+  relatedDocumentId: string;
+}
+
+/**
+ * Brings already-dispatched stock back onto the books, at its original cost
+ * layer — used when pieces physically return with no ReturnRequest/customer
+ * claim behind them (docs/06-fleek-order-flow.md: Fleek QC-rejected pieces,
+ * or an order cancelled after dispatch). dispatchPickAllocation's dispatch
+ * step is destructive — it decrements CostLayer.quantityRemaining with no
+ * surviving StockState row — so there is nothing to "transfer" the way
+ * gradeTransfer does; this reverses that decrement and creates/increments a
+ * StockState row at destinationState instead. Mirrors the stock half of
+ * returnService.ts's receiveReturnLine, minus the ReturnRequest/claim
+ * bookkeeping that doesn't apply here.
+ */
+export async function receiveDispatchedStockBack(input: ReceiveDispatchedStockBackInput) {
+  return runSerializable(async (tx) => {
+    const qty = new Decimal(input.quantity);
+    const costLayer = await tx.costLayer.findUniqueOrThrow({
+      where: { id: input.costLayerId },
+      include: { lot: true },
+    });
+    const productId = costLayer.lot.productId;
+
+    await tx.costLayer.update({
+      where: { id: costLayer.id },
+      data: { quantityRemaining: costLayer.quantityRemaining.plus(qty) },
+    });
+
+    await upsertStockState(tx, {
+      productId,
+      gradeId: costLayer.gradeId,
+      binId: costLayer.binId,
+      costLayerId: costLayer.id,
+      state: input.destinationState,
+      onHandDelta: qty,
+    });
+
+    await tx.stockMovement.create({
+      data: {
+        type: "receive_dispatched_stock_back",
+        productId,
+        gradeId: costLayer.gradeId,
+        binId: costLayer.binId,
+        costLayerId: costLayer.id,
+        quantity: qty,
+        relatedDocumentType: input.relatedDocumentType,
+        relatedDocumentId: input.relatedDocumentId,
+        actorUserId: input.actorUserId,
+      },
+    });
+
+    return { costLayerId: costLayer.id, gradeId: costLayer.gradeId, binId: costLayer.binId };
   });
 }
 

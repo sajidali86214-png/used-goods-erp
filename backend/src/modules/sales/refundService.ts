@@ -6,6 +6,7 @@ export async function createRefund(params: {
   returnRequestId?: string;
   amount: Decimal | number;
   currencyId: string;
+  settledBy?: "bank" | "fleek_deduction";
 }) {
   return prisma.refund.create({
     data: {
@@ -14,6 +15,7 @@ export async function createRefund(params: {
       amount: new Decimal(params.amount),
       currencyId: params.currencyId,
       status: "pending",
+      settledBy: params.settledBy ?? "bank",
     },
   });
 }

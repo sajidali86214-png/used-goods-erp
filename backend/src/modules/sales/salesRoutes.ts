@@ -12,6 +12,8 @@ import {
   updateOrderStatus,
   setOrderExchangeRate,
   attachDerivedStatus,
+  deriveOrderTab,
+  type OrderTab,
 } from "./salesOrderService.js";
 import { lockExchangeRate } from "../finance/currencyService.js";
 import { reserveStock, releaseReservation, suggestAllocation } from "./reservationService.js";
@@ -32,6 +34,17 @@ import { autoFulfilAndDispatchOrder, autoReserveOrder } from "./fulfilmentAutoma
 import { postSaleDispatch, postRefund } from "../finance/ledgerService.js";
 import { deleteSalesOrder } from "../admin/deletionService.js";
 import { prisma } from "../../lib/prisma.js";
+import {
+  acceptFleekOrder,
+  dispatchFleekOrder,
+  recordQcResult,
+  receiveReturnedPieces,
+  cancelFleekOrder,
+  markDelivered,
+  recordPostDeliveryRefund,
+  listNeedsAttention,
+  autoCloseFleekOrders,
+} from "./fleekFlowService.js";
 
 const createOrderSchema = z.object({
   channelId: z.string().uuid(),
@@ -51,6 +64,8 @@ const createOrderSchema = z.object({
   shippingPerUnit: z.number().nonnegative().optional(),
   commissionType: z.enum(["percentage", "fixed"]).optional(),
   commissionValue: z.number().nonnegative().optional(),
+  bundleType: z.enum(["custom", "direct"]).optional(),
+  estimatedShipping: z.number().nonnegative().optional(),
   lines: z
     .array(
       z.object({
@@ -106,6 +121,7 @@ const updateOrderLineSchema = z.object({
   discountType: z.enum(["percentage", "fixed"]).nullable().optional(),
   discountValue: z.number().nonnegative().optional(),
   taxesFees: z.number().nonnegative().optional(),
+  priceOverrideReason: z.string().optional(),
 });
 
 const setExchangeRateSchema = z.object({
@@ -211,20 +227,163 @@ const createRefundSchema = z.object({
 
 const markRefundPaidSchema = z.object({ paymentMethodAccountId: z.string().min(1) });
 
+const fleekQcSchema = z.object({
+  lines: z.array(z.object({ orderLineId: z.string().uuid(), keptQty: z.number().nonnegative() })).min(1),
+});
+
+const fleekReturnedPiecesSchema = z.object({
+  lines: z
+    .array(z.object({ orderLineId: z.string().uuid(), qty: z.number().positive(), gradeId: z.string().uuid(), binId: z.string().uuid() }))
+    .min(1),
+});
+
+const fleekCancelSchema = z.object({
+  feeGbp: z.number().nonnegative().optional(),
+  reason: z.string().min(1),
+});
+
+const fleekDeliveredSchema = z.object({
+  deliveredAt: z.coerce.date().optional(),
+});
+
+const fleekRefundSchema = z.object({
+  amountGbp: z.number().positive(),
+  stockComingBack: z.boolean(),
+  lines: z.array(z.object({ orderLineId: z.string().uuid(), qty: z.number().positive() })).optional(),
+  reason: z.string().min(1),
+});
+
 export async function salesRoutes(app: FastifyInstance) {
+  // One tab taxonomy for every channel (the owner's call — see deriveOrderTab):
+  // a Fleek order's own stage IS the tab; every other channel's tab is
+  // derived from the same orderStatus the rest of this page already shows.
+  // "refunds" and "needs_attention" are cross-cutting flags, not stages —
+  // an order can be e.g. both "delivered" and have an open refund.
+  async function classifyOrders<T extends { id: string; channelId: string; status: string; qcStatus: string; paymentStatus: string; stage: string; lines: { id: string; quantity: unknown }[] }>(
+    orders: T[],
+  ) {
+    const channels = await prisma.salesChannel.findMany({ where: { id: { in: [...new Set(orders.map((o) => o.channelId))] } } });
+    const flowTypeByChannelId = new Map(channels.map((c) => [c.id, c.flowType]));
+
+    const openRefundOrderIds = new Set(
+      (await prisma.refund.findMany({ where: { status: { in: ["pending", "partially_refunded"] } }, select: { orderId: true } })).map(
+        (r) => r.orderId,
+      ),
+    );
+    const needsAttentionOrderIds = new Set((await listNeedsAttention()).map((f) => f.orderId));
+
+    return Promise.all(
+      orders.map(async (order) => {
+        const flowType = flowTypeByChannelId.get(order.channelId) ?? "simple";
+        const tab = await deriveOrderTab(order as Parameters<typeof deriveOrderTab>[0], flowType);
+        return {
+          order,
+          isFleek: flowType === "fleek",
+          tab,
+          hasOpenRefund: openRefundOrderIds.has(order.id),
+          needsAttention: needsAttentionOrderIds.has(order.id),
+        };
+      }),
+    );
+  }
+
   app.get(
     "/sales/orders",
     { preHandler: requirePermission("order.create") },
-    async () => {
-      const orders = await prisma.salesOrder.findMany({
+    async (request) => {
+      const query = request.query as { tab?: string; channelId?: string; search?: string; page?: string; pageSize?: string };
+      const page = Math.max(1, parseInt(query.page ?? "1", 10) || 1);
+      const pageSize = Math.min(200, Math.max(1, parseInt(query.pageSize ?? "25", 10) || 25));
+
+      const channelFilter = query.channelId ? { channelId: query.channelId } : {};
+      const searchFilter = query.search
+        ? {
+            OR: [
+              { orderNumber: { contains: query.search, mode: "insensitive" as const } },
+              { externalOrderId: { contains: query.search, mode: "insensitive" as const } },
+            ],
+          }
+        : {};
+      const where = { ...channelFilter, ...searchFilter };
+
+      const candidates = await prisma.salesOrder.findMany({
+        where,
         include: { customer: true, lines: true },
         orderBy: { createdAt: "desc" },
-        take: 200,
       });
-      return Promise.all(
-        orders.map(async (order) => ({ ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) })),
+
+      const classified = await classifyOrders(candidates);
+      const filtered = classified.filter((c) => {
+        if (!query.tab || query.tab === "all") return true;
+        if (query.tab === "refunds") return c.hasOpenRefund;
+        if (query.tab === "needs_attention") return c.needsAttention;
+        return c.tab === query.tab;
+      });
+
+      const total = filtered.length;
+      const page_ = filtered.slice((page - 1) * pageSize, page * pageSize);
+      const rows = await Promise.all(
+        page_.map(async ({ order, tab, isFleek, hasOpenRefund, needsAttention }) => ({
+          ...(await attachDerivedStatus(order)),
+          costSummary: computeOrderCostSummary(order),
+          tab,
+          isFleek,
+          hasOpenRefund,
+          needsAttention,
+        })),
       );
+      return { orders: rows, total, page, pageSize };
     },
+  );
+
+  // Order counts per tab, for the Sales Orders list page's tab bar (Part F)
+  // — split by Fleek vs other channels, since this is one list for every
+  // channel, not a separate Fleek page (see deriveOrderTab).
+  app.get(
+    "/sales/orders/stage-counts",
+    { preHandler: requirePermission("order.create") },
+    async () => {
+      // classifyOrders re-derives status per non-Fleek order (a query per
+      // line, plus more), so running it over every order ever placed makes
+      // this tab bar slower every month. Bounding to recent orders keeps it
+      // fast; a tab's count can then miss an order older than this window,
+      // which only matters for a long-settled (closed/cancelled/delivered)
+      // order nobody is tracking by tab count anymore — the orders list
+      // itself (GET /sales/orders) has no such limit.
+      const threeYearsAgo = new Date();
+      threeYearsAgo.setFullYear(threeYearsAgo.getFullYear() - 3);
+      const orders = await prisma.salesOrder.findMany({ where: { createdAt: { gte: threeYearsAgo } }, include: { lines: true } });
+      const classified = await classifyOrders(orders);
+
+      const tabs: (OrderTab | "refunds" | "needs_attention")[] = [
+        "accepted",
+        "dispatched",
+        "awaiting_payout",
+        "in_transit",
+        "delivered",
+        "cancelled",
+        "closed",
+        "refunds",
+        "needs_attention",
+      ];
+      const counts: Record<string, { total: number; fleek: number; other: number }> = {
+        all: { total: classified.length, fleek: classified.filter((c) => c.isFleek).length, other: classified.filter((c) => !c.isFleek).length },
+      };
+      for (const tab of tabs) {
+        const inTab = classified.filter((c) =>
+          tab === "refunds" ? c.hasOpenRefund : tab === "needs_attention" ? c.needsAttention : c.tab === tab,
+        );
+        counts[tab] = { total: inTab.length, fleek: inTab.filter((c) => c.isFleek).length, other: inTab.filter((c) => !c.isFleek).length };
+      }
+      return counts;
+    },
+  );
+
+  // Derived "needs attention" list (Part C10) — never a stored stage, just a read-time flag.
+  app.get(
+    "/sales/orders/needs-attention",
+    { preHandler: requirePermission("order.create") },
+    async () => listNeedsAttention(),
   );
 
   app.get(
@@ -240,10 +399,13 @@ export async function salesRoutes(app: FastifyInstance) {
           shipments: { include: { lines: true } },
           returnRequests: true,
           refunds: true,
+          qcResultLines: true,
         },
       });
       if (!order) return reply.code(404).send({ error: "not_found" });
-      return { ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order) };
+      // channelId is a plain reference, not a Prisma relation (see this file's header) — fetched separately.
+      const channel = await prisma.salesChannel.findUnique({ where: { id: order.channelId }, select: { flowType: true, label: true } });
+      return { ...(await attachDerivedStatus(order)), costSummary: computeOrderCostSummary(order), channelFlowType: channel?.flowType ?? null, channelLabel: channel?.label ?? null };
     },
   );
 
@@ -263,10 +425,16 @@ export async function salesRoutes(app: FastifyInstance) {
     { preHandler: requirePermission("order.create") },
     async (request, reply) => {
       const body = createOrderSchema.parse(request.body);
+      const channel = await prisma.salesChannel.findUniqueOrThrow({ where: { id: body.channelId } });
+      const isFleek = channel.flowType === "fleek";
 
       const pkr = await prisma.currency.findUniqueOrThrow({ where: { code: "PKR" } });
       let exchangeRateSnapshotId: string | undefined;
-      if (body.currencyId !== pkr.id) {
+      // A Fleek order never asks the seller for a rate (Part F2 has no rate
+      // field on its form) — acceptFleekOrder below locks the latest
+      // daily-refreshed rate itself. Every other non-PKR order still needs
+      // one typed in here, same as before.
+      if (body.currencyId !== pkr.id && !isFleek) {
         if (!body.exchangeRate) {
           return reply.code(400).send({ error: "exchangeRate is required for a non-PKR order" });
         }
@@ -288,6 +456,17 @@ export async function salesRoutes(app: FastifyInstance) {
         actorUserId: request.authUser!.id,
         actorHasPriceOverride: request.authUser!.permissions.has("price.override"),
       });
+
+      if (isFleek) {
+        // A Fleek order has no separate draft-editing step today (Part F2's
+        // form posts the whole order at once) — "accepted" per
+        // docs/06-fleek-order-flow.md Part C1 happens "at the end of
+        // create+confirm", so both run here rather than needing a second
+        // client call to the (currently unused) confirm route.
+        await confirmOrder(order.id);
+        const { order: accepted, autoReservation } = await acceptFleekOrder(order.id, request.authUser!.id);
+        return reply.code(201).send({ ...accepted, autoReservation });
+      }
 
       // Reserve whatever's immediately available, best-effort — never fails
       // order creation itself (the order is bookable regardless of current
@@ -379,7 +558,10 @@ export async function salesRoutes(app: FastifyInstance) {
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = updateOrderLineSchema.parse(request.body);
-      const line = await updateOrderLine(id, body);
+      const line = await updateOrderLine(id, body, {
+        actorUserId: request.authUser!.id,
+        actorHasPriceOverride: request.authUser!.permissions.has("price.override"),
+      });
       return reply.send(line);
     },
   );
@@ -629,4 +811,87 @@ export async function salesRoutes(app: FastifyInstance) {
       return reply.send(refund);
     },
   );
+
+  // --- Fleek stage engine actions (docs/06-fleek-order-flow.md Part C11) ---
+  // Each reuses fleekFlowService.ts; business-rule rejections (wrong stage,
+  // etc.) are plain Errors, caught by the global error handler as 422.
+
+  app.post(
+    "/sales/orders/:id/fleek/dispatch",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const result = await dispatchFleekOrder(id, request.authUser!.id);
+      return reply.send(result);
+    },
+  );
+
+  app.post(
+    "/sales/orders/:id/fleek/qc",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = fleekQcSchema.parse(request.body);
+      const result = await recordQcResult(id, body.lines, request.authUser!.id);
+      return reply.send(result);
+    },
+  );
+
+  app.post(
+    "/sales/orders/:id/fleek/returned-pieces",
+    { preHandler: requirePermission("return.process") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = fleekReturnedPiecesSchema.parse(request.body);
+      const result = await receiveReturnedPieces(id, body.lines, request.authUser!.id);
+      return reply.send(result);
+    },
+  );
+
+  app.post(
+    "/sales/orders/:id/fleek/cancel",
+    { preHandler: requirePermission("order.create") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = fleekCancelSchema.parse(request.body);
+      const result = await cancelFleekOrder(id, body, request.authUser!.id);
+      return reply.send(result);
+    },
+  );
+
+  app.post(
+    "/sales/orders/:id/fleek/delivered",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = fleekDeliveredSchema.parse(request.body);
+      const result = await markDelivered(id, body.deliveredAt ?? new Date(), request.authUser!.id);
+      return reply.send(result);
+    },
+  );
+
+  app.post(
+    "/sales/orders/:id/fleek/refund",
+    { preHandler: requirePermission("refund.create") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = fleekRefundSchema.parse(request.body);
+      const result = await recordPostDeliveryRefund(id, body, request.authUser!.id);
+      return reply.code(201).send(result);
+    },
+  );
+
+  // Manual trigger for C9's close-eligibility check — same function as the
+  // (not-yet-scheduled) daily cron, scoped here to report on just this one
+  // order rather than every Fleek order at once.
+  app.post(
+    "/sales/orders/:id/fleek/close-now",
+    { preHandler: requirePermission("order.dispatch") },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const { closed } = await autoCloseFleekOrders(request.authUser!.id);
+      return reply.send({ closed: closed.includes(id) });
+    },
+  );
+
 }
